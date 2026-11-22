@@ -11,13 +11,31 @@ const supabase = createClient(
 const sendEmail=async(to,template,data)=>{
   if(!to) return;
   try{
+    // The email function only accepts signed-in users, so we send the user's own session token
+    const{data:s}=await supabase.auth.getSession();
+    const token=s&&s.session&&s.session.access_token;
+    if(!token) return;
     await fetch("https://gfvsosvszxwazuqnsavq.supabase.co/functions/v1/send-email",{
       method:"POST",
-      headers:{"Content-Type":"application/json","Authorization":"Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdmdnNvc3Zzenh3YXp1cW5zYXZxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwODcxNjAsImV4cCI6MjA5MzY2MzE2MH0.SvSc1IDr_iK8YweQpKarmglQTPV7w2dNkKcbFim_Ztc"},
+      headers:{"Content-Type":"application/json","Authorization":"Bearer "+token},
       body:JSON.stringify({to,template,data:data||{}})
     });
-  }catch(e){console.warn("Email send failed:",e);}
+  }catch(e){devWarn("email not sent:",e&&e.message);}
 };
+
+// Welcome email: once per person per page load
+const _welcomeSent=new Set();
+function sendWelcomeOnce(userId,email,name){
+  if(!userId||_welcomeSent.has(userId)) return;
+  _welcomeSent.add(userId);
+  sendEmail(email,"user_welcome",{name,email});
+}
+
+// Google sign-in / sign-up (Google has already verified the email, so no code is needed)
+async function startGoogle(setErr){
+  const{error}=await supabase.auth.signInWithOAuth({provider:"google",options:{redirectTo:window.location.origin,queryParams:{prompt:"select_account"}}});
+  if(error){devWarn("google oauth:",error.message);setErr("Google sign-in isn't available right now. Please use your email instead.");}
+}
 
 
 // ── PAYSTACK CONFIG ──────────────────────────────────────────────────────────
@@ -50,7 +68,7 @@ const uploadChatFile=async(file,folder)=>{
   // Use random UUID to prevent path prediction and overwrite attacks
   const safeExt=ext.replace(/[^a-z0-9]/g,"");
   const fp=`${folder||"chat"}/${crypto.randomUUID()}.${safeExt}`;
-  for(const bucket of ["chat-files","listing-images"]){
+  for(const bucket of ["chat-files"]){
     const{error}=await supabase.storage.from(bucket).upload(fp,file,{upsert:false,contentType:file.type});
     if(!error){
       const{data:ud}=supabase.storage.from(bucket).getPublicUrl(fp);
@@ -69,7 +87,7 @@ const devLog=isDev?console.log:()=>{};
 const devWarn=isDev?console.warn:()=>{};
 // Only allow http(s) links from user-supplied URLs (blocks javascript:/data: injection)
 const safeHref=(u)=>{try{const x=new URL(String(u||""),window.location.origin);return(x.protocol==="https:"||x.protocol==="http:")?x.href:"#";}catch(e){return "#";}};
-const XAIROD_BUILD="v14.5 · 2 Nov 2026";
+const XAIROD_BUILD="v15.0 · 2 Nov 2026";
 try{console.info("Xairod build",XAIROD_BUILD);}catch(_e){devWarn("non-fatal:",_e&&_e.message);}
 
 // ── ORIGINAL APP CONSTANTS (restored from v13) ──
@@ -145,7 +163,9 @@ const CATS=[
   {id:"finance",l:"Finance",i:"💸",c:"#D35400"},
   {id:"jobs",l:"Jobs",i:"💼",c:"#1A5276"},
   {id:"transport",l:"Transport",i:"🚇",c:"#717D7E"},
+  {id:"language",l:"Language",i:"🗣️",c:"#1ABC9C"},
 ];
+const CAT_OTHER={id:"other",l:"Other",i:"🏢",c:"#717D7E"};
 
 const DATA=[
   {id:"1",name:"Mama Chioma's Kitchen",cat:"food",city:"Nasr City",desc:"Jollof, egusi, pounded yam. Tastes exactly like home.",rating:4.9,rc:84,top:true,african:true,icon:"🍲",phone:"+20 100 123 4567",hours:"11am–10pm",price:"$$",verified:true,lat:30.0626,lng:31.3219,images:[]},
@@ -299,8 +319,8 @@ function OpportunityRadar({user,listings,saved,userPrefs,onOpenListing}){
     if(saved.size>0){
       const savedIds=[...saved].slice(0,5);
       const{data:savedListings}=await supabase.from("listings")
-        .select("id,name,rating,updated_at").in("id",savedIds);
-      (savedListings||[]).filter(l=>l.rating>=4).forEach(l=>radarItems.push({
+        .select("id,name,rating,review_count,updated_at").in("id",savedIds);
+      (savedListings||[]).filter(l=>(l.review_count||0)>0&&l.rating>=4).forEach(l=>radarItems.push({
         id:`saved_${l.id}`,type:"saved_update",icon:"⭐",
         title:`${l.name} is highly rated`,
         sub:`Rating: ${l.rating}/5 · In your saved list`,
@@ -589,7 +609,7 @@ function ToastStack(){
   const{toasts,setToasts,markRead}=useNotif();
   if(!toasts?.length)return null;
   return(
-    <div style={{position:"fixed",bottom:80,right:12,zIndex:999,display:"flex",flexDirection:"column-reverse",gap:8,width:300}}>
+    <div style={{position:"fixed",bottom:"calc(80px + env(safe-area-inset-bottom))",right:12,zIndex:999,display:"flex",flexDirection:"column-reverse",gap:8,width:300}}>
       {toasts.map(t=>(
         <div key={t.tid} onClick={()=>{markRead(t.id);setToasts(p=>p.filter(x=>x.tid!==t.tid));}}
           style={{background:"var(--bg)",border:"1px solid var(--bdr)",borderLeft:"4px solid var(--g)",borderRadius:12,padding:"11px 13px",boxShadow:"0 8px 28px rgba(0,0,0,0.15)",cursor:"pointer",display:"flex",gap:10,alignItems:"flex-start"}}>
@@ -873,7 +893,7 @@ function DirectRoomScreen({room,user,onBack,onGoToRequests}){
   };
 
   return(
-    <div style={{display:"flex",flexDirection:"column",height:"100dvh",background:"var(--bg)"}}>
+    <div style={{position:"absolute",inset:0,display:"flex",flexDirection:"column",background:"var(--bg)"}}>
       {/* Header */}
       <div style={{background:"var(--g)",padding:"12px 17px",display:"flex",alignItems:"center",gap:12,flexShrink:0}}>
         <button onClick={onBack} style={{background:"none",border:"none",color:"white",fontSize:22,cursor:"pointer",padding:0,lineHeight:1}}>←</button>
@@ -1023,7 +1043,7 @@ Paystack ref: ${response.reference}`,
       )}
 
       {/* Input bar */}
-      <div style={{padding:"10px 17px 28px",background:"var(--bg)",borderTop:"1px solid var(--bdr)",flexShrink:0}}>
+      <div style={{padding:"10px 17px 12px",background:"var(--bg)",borderTop:"1px solid var(--bdr)",flexShrink:0}}>
         {attachedFile&&<div style={{padding:"0 0 6px"}}><FilePreviewCard file={attachedFile} sending={fileSending} onRemove={()=>setAttachedFile(null)}/></div>}
       <div style={{display:"flex",gap:8,alignItems:"flex-end"}}>
           {/* File attachment — all users */}
@@ -3070,6 +3090,7 @@ const css=`
 :root{--g:#0A6B3E;--gl:#12A05C;--gold:#C8861A;--ink:#0D0A05;--sand:#F7F0E3;--sand2:#EDE4CC;--sub:#7C6E52;--wh:#FEFCF7;--warn:#C0392B;--blue:#2471A3;--purple:#8E44AD;--bg:var(--wh);--card:#fff;--bdr:var(--sand2);--txt:var(--ink);}
 [data-dark=true]{--bg:#0C1810;--card:#122018;--bdr:#1B3025;--txt:#FEFCF7;--sub:#6B9A78;--sand:#152B1E;--sand2:#1B3025;}
 html,body{height:100%;height:100dvh;font-family:'Outfit',sans-serif;background:#03311A;overflow:hidden;}
+@media(max-width:767px){html.xr-app,html.xr-app body{background:#FEFCF7;}html.xr-app.xr-dark,html.xr-app.xr-dark body{background:#0C1810;}}
 #root{height:100%;height:100dvh;display:flex;flex-direction:column;}
 .app{
   height:100%;
@@ -3100,7 +3121,7 @@ html,body{height:100%;height:100dvh;font-family:'Outfit',sans-serif;background:#
 @keyframes tw{0%,100%{opacity:0}50%{opacity:1}}
 
 /* AUTH */
-.auth{position:absolute;inset:0;display:flex;flex-direction:column;background:radial-gradient(ellipse at 70% 20%,rgba(18,160,92,0.2) 0%,transparent 55%),#03311A;}
+.auth{position:absolute;inset:0;padding-top:env(safe-area-inset-top);display:flex;flex-direction:column;background:radial-gradient(ellipse at 70% 20%,rgba(18,160,92,0.2) 0%,transparent 55%),#03311A;}
 .auth-scroll{flex:1;overflow-y:auto;padding:0 22px 36px;}
 .auth-scroll::-webkit-scrollbar{display:none;}
 .auth-head{padding:32px 0 18px;text-align:center;}
@@ -3182,14 +3203,14 @@ html,body{height:100%;height:100dvh;font-family:'Outfit',sans-serif;background:#
 .edit-avatar-btn{background:var(--sand);border:1.5px solid var(--bdr);border-radius:10px;padding:8px 14px;font-family:'Outfit',sans-serif;font-size:12px;font-weight:600;color:var(--g);cursor:pointer;}
 .edit-save-btn{width:100%;background:var(--g);color:white;border:none;border-radius:12px;padding:14px;font-family:'Outfit',sans-serif;font-size:15px;font-weight:700;cursor:pointer;margin-top:8px;box-shadow:0 4px 16px rgba(10,107,62,0.28);}
 .edit-cancel-btn{width:100%;background:none;border:1.5px solid var(--bdr);color:var(--sub);border-radius:12px;padding:12px;font-family:'Outfit',sans-serif;font-size:13px;cursor:pointer;margin-top:8px;}
-.topbar{position:sticky;top:0;z-index:50;background:var(--bg);padding:12px 17px 9px;border-bottom:1px solid var(--bdr);display:flex;align-items:center;justify-content:space-between;flex-shrink:0;transition:background 0.3s;}
+.topbar{position:sticky;top:0;z-index:50;background:var(--bg);padding:calc(12px + env(safe-area-inset-top)) 17px 9px;border-bottom:1px solid var(--bdr);display:flex;align-items:center;justify-content:space-between;flex-shrink:0;transition:background 0.3s;}
 .logo{font-family:'Fraunces',serif;font-size:22px;font-weight:900;letter-spacing:-0.5px;cursor:pointer;}
 .logo .x{color:var(--g);} .logo .d{color:var(--gold);}
 .top-right{display:flex;align-items:center;gap:6px;}
 .icon-btn{width:34px;height:34px;border-radius:50%;background:var(--sand);border:none;display:flex;align-items:center;justify-content:center;font-size:14px;cursor:pointer;position:relative;transition:background 0.2s;}
 .icon-btn:hover{background:var(--sand2);}
 .notif-dot{position:absolute;top:5px;right:5px;width:7px;height:7px;background:var(--warn);border-radius:50%;border:2px solid var(--bg);}
-.main-scroll{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;min-height:0;}
+.main-scroll{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;min-height:0;position:relative;}
 .main-scroll::-webkit-scrollbar{display:none;}
 .bottom-nav{
   flex-shrink:0;
@@ -3260,6 +3281,47 @@ html,body{height:100%;height:100dvh;font-family:'Outfit',sans-serif;background:#
 .star-icon{color:var(--gold);font-size:11px;}
 .rating-num{font-size:11px;font-weight:700;}
 .rating-count{font-size:10px;color:var(--sub);}
+.sidebar-logo{display:none;}
+@media(max-width:767px){.app{position:fixed;top:0;bottom:0;left:0;right:0;height:auto;margin:0 auto;}}
+.hm-top{padding:6px 0 4px;}
+.hm-hello{font-size:13px;color:var(--sub);font-weight:600;}
+.hm-title{font-family:'Fraunces',serif;font-size:24px;line-height:1.15;font-weight:900;color:var(--txt);margin:2px 0 12px;}
+.hm-search{display:flex;align-items:center;gap:8px;background:var(--card);border:1.5px solid var(--bdr);border-radius:14px;padding:4px 4px 4px 12px;}
+.hm-search:focus-within{border-color:var(--g);}
+.hm-search input{flex:1;min-width:0;border:none;outline:none;background:transparent;color:var(--txt);font-family:inherit;font-size:15px;padding:10px 0;}
+.hm-clear{border:none;background:transparent;color:var(--sub);font-size:20px;line-height:1;width:32px;height:32px;cursor:pointer;}
+.hm-go{border:none;border-radius:10px;background:var(--g);color:#fff;font-weight:800;font-size:13px;padding:10px 14px;cursor:pointer;}
+.hm-cats{display:flex;gap:10px;overflow-x:auto;margin:0 -17px;padding:4px 17px 8px;scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch;scrollbar-width:none;}
+.hm-cats::-webkit-scrollbar{display:none;}
+.hm-cat{flex:0 0 72px;scroll-snap-align:start;display:flex;flex-direction:column;align-items:center;gap:6px;border:none;background:transparent;cursor:pointer;padding:0;font-family:inherit;}
+.hm-cat-ic{width:56px;height:56px;border-radius:18px;display:flex;align-items:center;justify-content:center;font-size:26px;}
+.hm-cat-l{font-size:11px;font-weight:700;color:var(--txt);max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.hm-chips{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 2px;}
+.hm-chip{border:1px solid var(--bdr);background:var(--card);color:var(--txt);border-radius:20px;padding:8px 12px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit;}
+.hm-cta{display:flex;align-items:center;gap:12px;background:linear-gradient(135deg,var(--g),#0A6B3E);color:#fff;border-radius:16px;padding:14px;}
+.hm-cta b{display:block;font-size:14px;margin-bottom:2px;}
+.hm-cta span{font-size:12px;opacity:.85;line-height:1.35;}
+.hm-cta-btn{flex-shrink:0;background:#fff;color:#0A6B3E;font-weight:800;font-size:12px;border-radius:10px;padding:9px 12px;text-decoration:none;white-space:nowrap;}
+.hm-loc{width:100%;display:flex;align-items:center;gap:10px;border:1.5px dashed var(--bdr);background:transparent;color:var(--txt);border-radius:14px;padding:12px 14px;font-family:inherit;font-size:13px;font-weight:700;cursor:pointer;text-align:left;}
+.hm-loc small{display:block;font-weight:500;color:var(--sub);font-size:11px;margin-top:1px;}
+.xc{display:flex;gap:12px;background:var(--card);border:1px solid var(--bdr);border-radius:16px;padding:10px;margin-bottom:10px;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:transform .15s,box-shadow .2s;}
+.xc:active{transform:scale(.985);}
+.xc:focus-visible{outline:2px solid var(--g);outline-offset:2px;}
+.xc-media{position:relative;width:96px;height:96px;flex-shrink:0;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:34px;}
+.xc-feat{position:absolute;left:0;top:0;background:var(--gold);color:#fff;font-size:9px;font-weight:800;letter-spacing:.04em;padding:3px 8px;border-radius:0 0 10px 0;}
+.xc-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+.xc-row{display:flex;align-items:flex-start;gap:6px;}
+.xc-name{flex:1;min-width:0;font-weight:700;font-size:14px;line-height:1.25;color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.xc-ver{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-left:5px;border-radius:50%;background:var(--g);color:#fff;font-size:9px;font-weight:800;vertical-align:1px;}
+.xc-save{width:40px;height:40px;margin:-8px -8px -4px 0;border:none;background:transparent;font-size:17px;display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;}
+.xc-sub{font-size:11.5px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.xc-desc{font-size:12px;line-height:1.4;color:var(--sub);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+.xc-foot{display:flex;align-items:center;gap:8px;margin-top:auto;font-size:11.5px;}
+.xc-rate{font-weight:700;color:var(--txt);}
+.xc-rate b{color:var(--gold);}
+.xc-count{color:var(--sub);font-weight:500;}
+.xc-new{color:var(--sub);font-weight:600;}
+.xc-more{margin-left:auto;color:var(--g);font-weight:700;white-space:nowrap;}
 .top-badge{position:absolute;top:10px;right:10px;background:var(--gold);color:white;font-size:9px;font-weight:800;padding:2px 7px;border-radius:5px;letter-spacing:0.8px;}
 .save-btn{background:none;border:none;cursor:pointer;font-size:16px;padding:2px;transition:transform 0.15s;}
 .save-btn:active{transform:scale(1.35);}
@@ -3297,7 +3359,7 @@ html,body{height:100%;height:100dvh;font-family:'Outfit',sans-serif;background:#
 .success-msg{background:rgba(10,107,62,0.1);border:1px solid rgba(10,107,62,0.2);border-radius:10px;padding:11px 13px;text-align:center;color:var(--g);font-weight:600;font-size:13px;margin-bottom:12px;}
 
 /* MODAL */
-.modal-bg{position:absolute;inset:0;background:rgba(0,0,0,0.5);z-index:80;display:flex;align-items:flex-end;}
+.modal-bg{position:absolute;inset:0;background:rgba(0,0,0,0.5);z-index:80;display:flex;align-items:flex-end;padding-bottom:env(safe-area-inset-bottom);}
 .modal-sheet{background:var(--bg);border-radius:20px 20px 0 0;padding:17px 17px 30px;width:100%;max-height:90%;overflow-y:auto;animation:slideup 0.28s cubic-bezier(0.22,1,0.36,1);}
 .modal-sheet::-webkit-scrollbar{display:none;}
 @keyframes slideup{from{transform:translateY(100%)}to{transform:translateY(0)}}
@@ -3509,44 +3571,74 @@ function StarsBg(){
 }
 
 // ─── CARD COMPONENT ───────────────────────────────────────────────────────────
+// A rating is shown ONLY when the business has real reviews; otherwise "New listing" / "No reviews yet"
+function ratingInfo(item){
+  const n=Number(item.rc!=null?item.rc:item.review_count)||0;
+  const r=Number(item.rating)||0;
+  if(n>0&&r>0) return{kind:"rated",rating:r,count:n};
+  const t=item.created_at?new Date(item.created_at).getTime():0;
+  if(t&&Date.now()-t<30*86400000) return{kind:"new"};
+  return{kind:"none"};
+}
+const shortText=(s,n)=>{const t=String(s||"").replace(/\s+/g," ").trim();return t.length>n?t.slice(0,n-1).trimEnd()+"…":t;};
+function RatingLine({item}){
+  const ri=ratingInfo(item);
+  if(ri.kind==="rated") return(
+    <div style={{display:"flex",alignItems:"center",gap:6}}><Stars r={ri.rating} sz={12}/>
+      <span style={{fontSize:11,color:"var(--sub)"}}>{ri.rating.toFixed(1)} · {ri.count} review{ri.count===1?"":"s"}</span></div>);
+  return <div style={{fontSize:11,color:"var(--sub)",fontWeight:600}}>{ri.kind==="new"?"New listing":"No reviews yet"}</div>;
+}
+
+// Photo with lazy loading, https-only URLs and a graceful fallback when it cannot load
+function SafeImg({src,alt,style,fallback,eager}){
+  const[failed,setFailed]=useState(false);
+  useEffect(()=>{setFailed(false);},[src]);
+  const url=src?safeHref(src):"#";
+  if(!src||url==="#"||failed) return fallback===undefined?null:fallback;
+  return <img src={url} alt={alt||""} loading={eager?"eager":"lazy"} decoding="async" onError={()=>setFailed(true)} style={style}/>;
+}
+
 function Card({item,onOpen,saved,onSave,onImpression}){
-  const cat=CATS.find(c=>c.id===item.cat)||CATS[0];
+  const cat=CATS.find(x=>x.id===item.cat)||CAT_OTHER;
   // Fire impression once on mount
   const firedRef=useRef(false);
   useEffect(()=>{
-    if(!firedRef.current&&onImpression){firedRef.current=true;onImpression();}
+    if(!firedRef.current&&typeof onImpression==="function"){
+      firedRef.current=true;
+      try{onImpression();}catch(e){}
+    }
   },[]);
+  const ri=ratingInfo(item);
+  const desc=shortText(item.desc,110);
+  const open=()=>onOpen(item);
   return(
-    <div className="card" onClick={()=>onOpen(item)} style={{borderLeft:`3px solid ${cat.c}`}}>
-      <div className="card-icon" style={{background:`${cat.c}18`}}>{item.icon}</div>
-      <div className="card-body">
-        <div className="card-name">
-          {item.name}
-          {item.verified&&<span className="verified">✓</span>}
+    <div className="xc" role="button" tabIndex={0} aria-label={item.name+", "+cat.l}
+      onClick={open} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();open();}}}>
+      <div className="xc-media" style={{background:`${cat.c}18`}}>
+        <SafeImg src={(item.images&&item.images[0])||item.logo_url} alt=""
+          fallback={<span aria-hidden="true">{cat.i}</span>}
+          style={{width:"100%",height:"100%",objectFit:"cover",display:"block"}}/>
+        {item.top&&<span className="xc-feat">Featured</span>}
+      </div>
+      <div className="xc-body">
+        <div className="xc-row">
+          <div className="xc-name">{item.name}{item.verified&&<span className="xc-ver" title="Verified business" aria-label="Verified business">✓</span>}</div>
+          <button type="button" className="xc-save" aria-label={saved?"Remove from saved":"Save business"} aria-pressed={!!saved}
+            onClick={e=>{e.stopPropagation();onSave(item.id);}}>{saved?"❤️":"🤍"}</button>
         </div>
-        <div className="card-tags">
-          <span className="tag-cat" style={{color:cat.c,background:`${cat.c}18`}}>{cat.l}</span>
-          <span className="tag-loc">📍{item.city}</span>
-          {item.african&&<span className="tag-african">🌍</span>}
-        </div>
-        <div className="card-desc">{item.desc}</div>
-        <div className="card-footer">
-          <div className="card-rating">
-            <span className="star-icon">★</span>
-            <span className="rating-num">{item.rating}</span>
-            <span className="rating-count"> ({item.rc})</span>
-          </div>
-          <button className="save-btn" onClick={e=>{e.stopPropagation();onSave(item.id);}}>
-            {saved?"❤️":"🤍"}
-          </button>
+        <div className="xc-sub"><span style={{color:cat.c,fontWeight:700}}>{cat.l}</span>{item.city?<span> · 📍 {item.city}</span>:null}{item.african?<span title="African-owned" aria-label="African-owned"> · 🌍</span>:null}{item._km!=null?<span> · {item._km<1?"<1":item._km.toFixed(1)} km</span>:null}</div>
+        {desc&&<div className="xc-desc">{desc}</div>}
+        <div className="xc-foot">
+          {ri.kind==="rated"
+            ?<span className="xc-rate"><b>★</b> {ri.rating.toFixed(1)} <span className="xc-count">({ri.count})</span></span>
+            :<span className="xc-new">{ri.kind==="new"?"New listing":"No reviews yet"}</span>}
+          <span className="xc-more">View details ›</span>
         </div>
       </div>
-      {item.top&&<div className="top-badge">★ TOP</div>}
     </div>
   );
 }
 
-// ─── DETAIL MODAL ─────────────────────────────────────────────────────────────
 function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
   const[rv,setRv]=useState("");
   const[rs,setRs]=useState(5);
@@ -3554,7 +3646,7 @@ function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
   const[galIdx,setGalIdx]=useState(0);
   const[rvErr,setRvErr]=useState("");
   const reviewLimiter=useRateLimit("submit_review",{maxCalls:3,windowMs:60000});
-  const cat=CATS.find(c=>c.id===item.cat)||CATS[0];
+  const cat=CATS.find(c=>c.id===item.cat)||CAT_OTHER;
   const hasImages=item.images&&item.images.length>0;
 
   const submitReview=()=>{
@@ -3587,7 +3679,11 @@ function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
         {/* F-073 — Multi-Image Gallery View */}
         {hasImages
           ?<div style={{position:"relative",margin:"0 -20px 13px",height:180,background:"var(--sand)",overflow:"hidden",borderRadius:0}}>
-            <img src={item.images[galIdx]} alt={item.name} style={{width:"100%",height:"100%",objectFit:"cover"}}/>
+            <SafeImg key={item.images[galIdx]} src={item.images[galIdx]} alt={item.name} eager
+              style={{width:"100%",height:"100%",objectFit:"cover"}}
+              fallback={<div style={{width:"100%",height:"100%",display:"flex",alignItems:"center",justifyContent:"center",fontSize:44,background:`${cat.c}18`}}>{item.icon}</div>}/>
+            {item.logo_url&&<SafeImg src={item.logo_url} alt=""
+              style={{position:"absolute",left:12,bottom:12,width:44,height:44,borderRadius:"50%",objectFit:"cover",border:"2px solid #fff",background:"#fff"}}/>}
             {item.images.length>1&&(
               <div style={{position:"absolute",bottom:8,left:0,right:0,display:"flex",justifyContent:"center",gap:5}}>
                 {item.images.map((_,i)=>(
@@ -3602,11 +3698,11 @@ function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
           <div className="modal-icon" style={{background:`${cat.c}18`}}>{item.icon}</div>
           <div style={{flex:1}}>
             <div className="modal-title">{item.name} {item.verified&&<span style={{fontSize:12,color:"var(--blue)"}}>✓</span>}</div>
-            <div><Stars r={item.rating} sz={12}/></div>
+            <RatingLine item={item}/>
             <div style={{display:"flex",gap:5,flexWrap:"wrap",marginTop:5}}>
               <span className="tag-cat" style={{color:cat.c,background:`${cat.c}18`,fontSize:9,fontWeight:600,padding:"2px 6px",borderRadius:6}}>{cat.l}</span>
               {item.african&&<span className="tag-african">🌍 African-owned</span>}
-              {item.top&&<span style={{fontSize:9,background:"var(--gold)",color:"white",padding:"2px 6px",borderRadius:4,fontWeight:700}}>★ TOP</span>}
+              {item.top&&<span style={{fontSize:9,background:"var(--gold)",color:"white",padding:"2px 6px",borderRadius:4,fontWeight:700}}>⭐ Featured</span>}
             </div>
           </div>
           <button className="save-btn" style={{fontSize:19}} onClick={()=>onSave(item.id)}>
@@ -3672,7 +3768,7 @@ function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
           🔒 Your request is tracked and protected · Reference ID generated automatically
         </div>
 
-        <div style={{fontFamily:"'Fraunces',serif",fontSize:15,fontWeight:700,marginBottom:10}}>Reviews <span style={{fontSize:11,color:"var(--sub)",fontFamily:"'Outfit',sans-serif",fontWeight:400}}>({item.rc})</span></div>
+        <div style={{fontFamily:"'Fraunces',serif",fontSize:15,fontWeight:700,marginBottom:10}}>Reviews <span style={{fontSize:11,color:"var(--sub)",fontFamily:"'Outfit',sans-serif",fontWeight:400}}>{Number(item.rc)>0?"("+item.rc+")":""}</span></div>
         <div style={{background:"var(--sand)",borderRadius:11,padding:12}}>
           <div style={{fontWeight:700,fontSize:12,marginBottom:9}}>Leave a Review</div>
           {done
@@ -3814,7 +3910,7 @@ function AdminPanel(){
         <div style={{padding:"0 17px"}}>
           <div style={{fontSize:11,color:"var(--sub)",marginBottom:10}}>Tap buttons to manage each listing</div>
           {listings.map(l=>{
-            const cat=CATS.find(c=>c.id===l.cat)||CATS[0];
+            const cat=CATS.find(c=>c.id===l.cat)||CAT_OTHER;
             return(
               <div key={l.id} className="admin-listing">
                 <div style={{width:38,height:38,borderRadius:9,background:`${cat.c}18`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,flexShrink:0}}>{l.icon}</div>
@@ -4016,11 +4112,10 @@ function Login({onSignup,onSuccess}){
           {loading&&<span className="spin"/>}{loading?"Signing in…":"Sign In →"}
         </button>
         <div className="or-row"><div className="or-line"/><span className="or-txt">or</span><div className="or-line"/></div>
-        <button className="social-btn">
+        <button type="button" className="social-btn" onClick={()=>startGoogle(setErr)}>
           <svg width="16" height="16" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.08 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.97 2.29-8.16 2.29-6.26 0-11.57-3.59-13.46-8.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
           Continue with Google
         </button>
-        <button className="social-btn">📱 Continue with Phone</button>
         <div className="switch-txt">No account? <span onClick={onSignup}>Sign up free</span></div>
       </div>
     </div>
@@ -4028,53 +4123,116 @@ function Login({onSignup,onSuccess}){
 }
 
 function Signup({onLogin,onBack,onSuccess}){
-  const[step,setStep]=useState(1);
+  const[step,setStep]=useState(1);   // 1 about you · 2 email · 3 code · 4 password
   const[form,setForm]=useState({name:"",city:"",role:"",email:"",pwd:"",confirm:""});
+  const[code,setCode]=useState("");
   const[show,setShow]=useState(false);
   const[loading,setLoading]=useState(false);
   const[err,setErr]=useState("");
+  const[info,setInfo]=useState("");
+  const[cooldown,setCooldown]=useState(0);
   const set=(k,v)=>setForm(f=>({...f,[k]:v}));
   const str=pwStrength(form.pwd);
-  const next=async()=>{
+  const email=form.email.trim().toLowerCase();
+
+  useEffect(()=>{
+    if(cooldown<=0) return;
+    const t=setTimeout(()=>setCooldown(x=>x-1),1000);
+    return()=>clearTimeout(t);
+  },[cooldown]);
+
+  // Step 2 → 3: email a 6-digit code (nothing is created until the code is entered)
+  const sendCode=async()=>{
+    setErr("");setInfo("");
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){setErr("Enter a valid email address.");return;}
+    setLoading(true);
+    const{error}=await supabase.auth.signInWithOtp({email,options:{shouldCreateUser:true,data:{name:form.name.trim(),city:form.city,role:form.role}}});
+    setLoading(false);
+    if(error){
+      const wait=/(\d+)\s*seconds?/i.exec(error.message||"");
+      if(error.status===429||wait||/rate/i.test(error.message||"")){
+        const s=wait?Number(wait[1]):60;setCooldown(s);setErr("Please wait "+s+" seconds before asking for another code.");
+      }else setErr("We couldn't send the code. Check the email address and try again.");
+      return;
+    }
+    setCode("");setInfo("We sent a 6-digit code to "+email+". It can take a minute — check spam too.");setCooldown(60);setStep(3);
+  };
+
+  // Step 3 → 4: check the code
+  const verify=async()=>{
+    setErr("");setInfo("");
+    const token=code.replace(/\D/g,"");
+    if(token.length!==6){setErr("Enter the 6-digit code from your email.");return;}
+    setLoading(true);
+    const{data,error}=await supabase.auth.verifyOtp({email,token,type:"email"});
+    if(error||!data||!data.user){setLoading(false);setErr("That code is wrong or has expired. Check it, or request a new one.");return;}
+    const u=data.user;
+    // A brand-new account was only just confirmed. An older account is simply signed in; its password is never changed here.
+    const confirmedAt=new Date(u.email_confirmed_at||u.confirmed_at||Date.now()).getTime();
+    if(Date.now()-confirmedAt<5*60*1000){setLoading(false);setStep(4);return;}
+    const{data:p}=await supabase.from("profiles").select("*").eq("id",u.id).maybeSingle();
+    setLoading(false);
+    onSuccess({id:u.id,email:u.email,name:(p&&p.name)||form.name.trim()||email.split("@")[0],city:p&&p.city,role:p&&p.role,isAdmin:!!(p&&p.is_admin),plan:(p&&p.plan)||"basic"});
+  };
+
+  // Step 4: choose a password, create the profile, welcome the user
+  const finish=async()=>{
+    setErr("");
+    if(form.pwd.length<8){setErr("Password must be at least 8 characters.");return;}
+    if(form.pwd!==form.confirm){setErr("Passwords don't match.");return;}
+    setLoading(true);
+    const{error}=await supabase.auth.updateUser({password:form.pwd,data:{name:form.name.trim(),city:form.city,role:form.role}});
+    if(error){setLoading(false);setErr(/weak|short|least|character/i.test(error.message||"")?"Please choose a stronger password.":"We couldn't save your password. Please try again.");return;}
+    const{data:cur}=await supabase.auth.getUser();
+    const uid=cur&&cur.user&&cur.user.id;
+    if(!uid){setLoading(false);setErr("Your session expired. Please start again.");setStep(2);return;}
+    const row={id:uid,name:form.name.trim(),email,city:form.city,role:form.role,is_admin:false,plan:"basic"};
+    await supabase.from("profiles").upsert(row);
+    sendWelcomeOnce(uid,email,row.name);
+    setLoading(false);
+    onSuccess({id:uid,email,name:row.name,city:row.city,role:row.role,isAdmin:false,plan:"basic"});
+  };
+
+  const next=()=>{
     setErr("");
     if(step===1){
-      if(!form.name.trim()){setErr("Enter your name.");return;}
-      if(!form.city){setErr("Select your city.");return;}
-      if(!form.role){setErr("Select your role.");return;}
+      if(!form.name.trim()||!form.city||!form.role){setErr("Please fill in all fields.");return;}
       setStep(2);
-    } else {
-      if(!form.email.includes("@")){setErr("Enter a valid email.");return;}
-      if(form.pwd.length<6){setErr("Password must be 6+ characters.");return;}
-      if(form.pwd!==form.confirm){setErr("Passwords do not match.");return;}
-      setLoading(true);
-      try{
-        const{data,error}=await supabase.auth.signUp({email:form.email.trim().toLowerCase(),password:form.pwd});
-        if(error){setLoading(false);setErr(error.message.includes("already")?"Account exists. Sign in instead.":"Could not create account. Try again.");return;}
-        if(!data?.user){setLoading(false);setErr("Could not create account.");return;}
-        await supabase.from("profiles").upsert({id:data.user.id,name:form.name.trim(),email:form.email.trim().toLowerCase(),city:form.city,role:form.role,plan:"basic",is_admin:false});
-        setLoading(false);
-        onSuccess({id:data.user.id,email:form.email.trim().toLowerCase(),name:form.name.trim(),city:form.city,role:form.role,isAdmin:false,plan:"basic"});
-      }catch(e){setLoading(false);setErr("Something went wrong. Try again.");}
-    }
+    }else if(step===2) sendCode();
+    else if(step===3) verify();
+    else finish();
   };
+  // as soon as all six digits are in, check them
+  useEffect(()=>{if(step===3&&code.length===6&&!loading) verify();},[code]); // eslint-disable-line
+
+  const heads={1:["Create Account","Tell us about yourself"],2:["Verify your email","We'll send you a 6-digit code"],3:["Enter your code","Check your inbox"],4:["Set Password","Your email is verified — now secure your account"]};
+  const labels={1:"Continue →",2:"Send verification code",3:"Verify & continue",4:"Create Account →"};
   return(
     <div className="auth">
       <StarsBg/>
       <div className="auth-scroll">
-        <button className="back-btn" onClick={step===1?onBack:()=>setStep(1)}>← Back</button>
+        {step<4&&<button className="back-btn" onClick={step===1?onBack:()=>{setErr("");setInfo("");setStep(step-1);}}>← Back</button>}
         <div className="auth-head" style={{paddingTop:12}}>
           <div className="auth-logo"><span className="x">X</span>airod<span className="d">.</span></div>
-          <h2>{step===1?"Create Account":"Set Password"}</h2>
-          <p>{step===1?"Tell us about yourself":"Secure your account"}</p>
+          <h2>{heads[step][0]}</h2>
+          <p>{heads[step][1]}</p>
         </div>
         <div className="step-bar">
-          {[1,2].map(s=><div key={s} className={`step-seg ${s<=step?"active":""}`}/>)}
+          {[1,2,3,4].map(s=><div key={s} className={`step-seg ${s<=step?"active":""}`}/>)}
         </div>
-        {err&&<div className="err">⚠️ {err}</div>}
+        {err&&<div className="err" role="alert">⚠️ {err}</div>}
+        {info&&<div role="status" style={{fontSize:12,color:"#4DD994",background:"rgba(77,217,148,0.08)",border:"1px solid rgba(77,217,148,0.2)",borderRadius:10,padding:"9px 12px",marginBottom:12,lineHeight:1.5}}>{info}</div>}
         {step===1&&<>
+          <button type="button" className="social-btn" onClick={()=>startGoogle(setErr)}>
+            <svg width="16" height="16" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.08 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.97 2.29-8.16 2.29-6.26 0-11.57-3.59-13.46-8.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+            Sign up with Google
+          </button>
+          <div style={{display:"flex",alignItems:"center",gap:10,margin:"14px 0",color:"rgba(254,252,247,0.35)",fontSize:11}}>
+            <div style={{flex:1,height:1,background:"rgba(254,252,247,0.12)"}}/>or sign up with email<div style={{flex:1,height:1,background:"rgba(254,252,247,0.12)"}}/>
+          </div>
           <div className="field">
             <label>Full Name</label>
-            <input placeholder="e.g. Adaeze Okonkwo" value={form.name} onChange={e=>set("name",e.target.value)}/>
+            <input placeholder="e.g. Adaeze Okonkwo" value={form.name} onChange={e=>set("name",e.target.value)} autoComplete="name"/>
           </div>
           <div className="field">
             <label>Country / City</label>
@@ -4103,13 +4261,39 @@ function Signup({onLogin,onBack,onSuccess}){
         {step===2&&<>
           <div className="field">
             <label>Email</label>
-            <input type="email" placeholder="you@email.com" value={form.email} onChange={e=>set("email",e.target.value)}/>
+            <input type="email" inputMode="email" autoComplete="email" placeholder="you@email.com" value={form.email} onChange={e=>set("email",e.target.value)}/>
           </div>
+          <div style={{fontSize:11,color:"rgba(254,252,247,0.45)",lineHeight:1.6,marginBottom:12}}>
+            We'll email you a code to confirm this address belongs to you. By continuing you agree to our{" "}
+            <a href="/terms" target="_blank" rel="noopener noreferrer" style={{color:"#4DD994",fontWeight:600,textDecoration:"underline"}}>Terms</a>
+            {" "}and{" "}
+            <a href="/privacy" target="_blank" rel="noopener noreferrer" style={{color:"#4DD994",fontWeight:600,textDecoration:"underline"}}>Privacy Policy</a>.
+          </div>
+        </>}
+        {step===3&&<>
+          <div className="field">
+            <label>6-digit code sent to {email}</label>
+            <input inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]*" maxLength={6} placeholder="······" aria-label="6-digit verification code"
+              value={code} onChange={e=>setCode(e.target.value.replace(/\D/g,"").slice(0,6))}
+              style={{letterSpacing:10,textAlign:"center",fontSize:26,fontWeight:800}}/>
+          </div>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:14}}>
+            <button type="button" disabled={cooldown>0||loading} onClick={sendCode}
+              style={{background:"none",border:"none",color:cooldown>0?"rgba(254,252,247,0.35)":"#4DD994",fontWeight:700,cursor:cooldown>0?"default":"pointer",padding:0,fontFamily:"inherit",fontSize:12}}>
+              {cooldown>0?"Resend code in "+cooldown+"s":"Resend code"}
+            </button>
+            <button type="button" onClick={()=>{setErr("");setInfo("");setStep(2);}}
+              style={{background:"none",border:"none",color:"rgba(254,252,247,0.6)",fontWeight:600,cursor:"pointer",padding:0,fontFamily:"inherit",fontSize:12}}>
+              Wrong email?
+            </button>
+          </div>
+        </>}
+        {step===4&&<>
           <div className="field">
             <label>Password</label>
             <div className="pw-wrap">
-              <input type={show?"text":"password"} placeholder="Create a password" value={form.pwd} onChange={e=>set("pwd",e.target.value)}/>
-              <button className="pw-eye" onClick={()=>setShow(!show)}>{show?"🙈":"👁️"}</button>
+              <input type={show?"text":"password"} autoComplete="new-password" placeholder="Create a password (8+ characters)" value={form.pwd} onChange={e=>set("pwd",e.target.value)}/>
+              <button type="button" className="pw-eye" aria-label={show?"Hide password":"Show password"} onClick={()=>setShow(!show)}>{show?"🙈":"👁️"}</button>
             </div>
           </div>
           {form.pwd&&<>
@@ -4118,17 +4302,11 @@ function Signup({onLogin,onBack,onSuccess}){
           </>}
           <div className="field">
             <label>Confirm Password</label>
-            <input type="password" placeholder="Repeat password" value={form.confirm} onChange={e=>set("confirm",e.target.value)}/>
-          </div>
-          <div style={{fontSize:11,color:"rgba(254,252,247,0.45)",lineHeight:1.6,marginBottom:12}}>
-            By signing up you agree to our{" "}
-            <a href="/terms" target="_blank" rel="noopener noreferrer" style={{color:"#4DD994",fontWeight:600,textDecoration:"underline"}}>Terms</a>
-            {" "}and{" "}
-            <a href="/privacy" target="_blank" rel="noopener noreferrer" style={{color:"#4DD994",fontWeight:600,textDecoration:"underline"}}>Privacy Policy</a>.
+            <input type="password" autoComplete="new-password" placeholder="Repeat password" value={form.confirm} onChange={e=>set("confirm",e.target.value)}/>
           </div>
         </>}
         <button className="auth-btn" onClick={next} disabled={loading}>
-          {loading&&<span className="spin"/>}{loading?"Please wait…":step===1?"Continue →":"Create Account →"}
+          {loading&&<span className="spin"/>}{loading?"Please wait…":labels[step]}
         </button>
         <div className="switch-txt">Have an account? <span onClick={onLogin}>Sign in</span></div>
       </div>
@@ -4457,7 +4635,7 @@ function CookieBanner(){
   if(!visible)return null;
 
   return(
-    <div style={{position:"absolute",left:12,right:12,bottom:78,zIndex:95,background:"var(--bg)",border:"1.5px solid var(--bdr)",borderRadius:14,padding:14,boxShadow:"0 -8px 30px rgba(0,0,0,0.15)"}}>
+    <div style={{position:"absolute",left:12,right:12,bottom:"calc(78px + env(safe-area-inset-bottom))",zIndex:95,background:"var(--bg)",border:"1.5px solid var(--bdr)",borderRadius:14,padding:14,boxShadow:"0 -8px 30px rgba(0,0,0,0.15)"}}>
       <div style={{display:"flex",gap:10,alignItems:"flex-start"}}>
         <div style={{fontSize:20,flexShrink:0}}>🍪</div>
         <div style={{flex:1}}>
@@ -4648,10 +4826,10 @@ function OnboardingPreferences({user,onDone}){
   });
 
   return(
-    <div style={{minHeight:"100vh",background:"var(--bg)",display:"flex",flexDirection:"column",padding:"0 0 32px"}}>
+    <div style={{position:"absolute",inset:0,overflowY:"auto",overflowX:"hidden",WebkitOverflowScrolling:"touch",background:"var(--bg)",display:"flex",flexDirection:"column",padding:"0 0 calc(32px + env(safe-area-inset-bottom))"}}>
       {/* Header */}
-      <div style={{padding:"52px 20px 20px",textAlign:"center"}}>
-        <div style={{fontFamily:"'Fraunces',serif",fontSize:13,fontWeight:900,color:"rgba(255,255,255,0.2)",marginBottom:16}}>
+      <div style={{padding:"calc(36px + env(safe-area-inset-top)) 20px 20px",textAlign:"center"}}>
+        <div style={{fontFamily:"'Fraunces',serif",fontSize:14,fontWeight:900,color:"var(--sub)",marginBottom:16}}>
           <span style={{color:"rgba(77,217,148,0.5)"}}>X</span>airod.
         </div>
         {/* Progress dots */}
@@ -4737,7 +4915,7 @@ function OnboardingPreferences({user,onDone}){
                 {saving?"Saving…":"Let's go 🌍"}
               </button>
             </div>
-            <button onClick={onDone} style={{width:"100%",marginTop:12,background:"none",border:"none",color:"var(--sub)",fontSize:12,cursor:"pointer",fontFamily:"'Outfit',sans-serif"}}>Skip for now</button>
+            <button onClick={async()=>{try{await supabase.from("profiles").update({onboarding_completed:true}).eq("id",user.id);}catch(e){}onDone();}} style={{width:"100%",marginTop:12,background:"none",border:"none",color:"var(--sub)",fontSize:12,cursor:"pointer",fontFamily:"'Outfit',sans-serif"}}>Skip for now</button>
           </>
         )}
       </div>
@@ -4903,8 +5081,8 @@ function ListingsSkeleton(){
   return(
     <div className="section" aria-busy="true" aria-label="Loading businesses">
       <div className="listing-grid">
-        {[0,1,2,3].map(i=>(
-          <div key={i} style={{height:150,borderRadius:14,background:"linear-gradient(90deg,rgba(255,255,255,0.04),rgba(255,255,255,0.09),rgba(255,255,255,0.04))",border:"1px solid var(--bdr)"}}/>
+        {[0,1,2].map(i=>(
+          <div key={i} style={{height:116,borderRadius:16,background:"linear-gradient(90deg,rgba(255,255,255,0.04),rgba(255,255,255,0.09),rgba(255,255,255,0.04))",border:"1px solid var(--bdr)"}}/>
         ))}
       </div>
     </div>
@@ -4934,58 +5112,111 @@ function ListingsEmpty(){
 }
 
 
-// ── DISCOVERY FEED (safe, no IIFEs in JSX) ───────────────────────────────────
-function DiscoveryFeed({listings,userPrefs,saved,recentlyViewed,onOpen,onSave,onImpression,user}){
-  if(!listings||listings.length===0) return null;
-  const prefs   = userPrefs||{interests:[],area:"",budget:null};
-  const savedSet= saved instanceof Set ? saved : new Set(saved||[]);
-  const viewed  = recentlyViewed||[];
-  const ranked     = scoreListings(listings,prefs,savedSet,viewed);
-  const pickedFor  = ranked.slice(0,6);
-  const newItems   = getNewListings(listings);
-  const continueEx = getContinueExploring(listings,viewed);
-  const popular    = [...listings]
-    .filter(l=>(l.rating||0)>=4||(l.review_count||0)>=3)
-    .sort((a,b)=>(b.rating||0)-(a.rating||0)).slice(0,6);
-  const interest   = (prefs.interests||[]).find(i=>catsForInterests([i]).length>0)||null;
-  const catLabel   = {housing:"🏠 Housing",health:"🏥 Health",food:"🍛 Food",
-    schools:"🎓 Schools",community:"🌍 Community",medical_tourism:"✈️ Medical Tourism"
-  }[interest]||"Based on Your Interests";
-  const interested = interest
-    ? listings.filter(l=>catsForInterests([interest]).includes(l.cat||l.category)).slice(0,6) : [];
-  const savedItems = listings.filter(l=>savedSet.has(l.id)).slice(0,6);
+// ── DISCOVERY FEED ───────────────────────────────────────────────────────────
+const haversineKm=(a,b)=>{
+  const R=6371,rad=x=>x*Math.PI/180;
+  const dLat=rad(b.lat-a.lat),dLng=rad(b.lng-a.lng);
+  const h=Math.sin(dLat/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLng/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+};
+const hasCoords=(l)=>Number.isFinite(Number(l.lat))&&Number.isFinite(Number(l.lng))&&(Number(l.lat)!==0||Number(l.lng)!==0);
 
-  const Sec=({title,items,section})=>{
-    if(!items||items.length===0) return null;
-    return(
-      <div className="section">
-        <div className="sec-head"><div className="sec-title">{title}</div></div>
-        <div className="listing-grid">
-          {items.map(item=>(
-            <Card key={item.id} item={item}
-              saved={savedSet.has(item.id)}
-              onSave={()=>onSave(item.id)}
-              onOpen={()=>onOpen(item)}
-              onImpression={()=>{ try{onImpression(item.id,section);}catch(_e){devWarn("non-fatal:",_e&&_e.message);} }}
-            />
-          ))}
-        </div>
-      </div>
-    );
-  };
-
+function ListingSection({title,items,section,savedSet,onOpen,onSave,onImpression}){
+  if(!items||items.length===0) return null;
   return(
-    <>
-      {user&&<Sec title="✦ Picked for You"    items={pickedFor}  section="picked_for_you"/>}
-      {user&&<Sec title="👁 Continue Exploring" items={continueEx} section="continue_exploring"/>}
-      <Sec title="🆕 New on Xairod"      items={newItems}   section="new_on_xairod"/>
-      {user&&interested.length>0&&<Sec title={catLabel} items={interested} section="based_on_interests"/>}
-      <Sec title="⭐ Popular in Cairo"   items={popular}    section="popular"/>
-      {user&&<Sec title="🔖 My Saved"  items={savedItems} section="my_saved"/>}
-    </>
+    <div className="section">
+      <div className="sec-head"><div className="sec-title">{title}</div></div>
+      <div className="listing-grid">
+        {items.map(item=>(
+          <Card key={item.id} item={item}
+            saved={savedSet.has(item.id)}
+            onSave={()=>onSave(item.id)}
+            onOpen={()=>onOpen(item)}
+            onImpression={()=>{try{onImpression(item.id,section);}catch(e){}}}/>
+        ))}
+      </div>
+    </div>
   );
 }
 
+// Nearby: asks for location only when the user taps (or already allowed it). Never stored or sent anywhere.
+function NearbySection({listings,savedSet,onOpen,onSave,onImpression}){
+  const[pos,setPos]=useState(null);
+  const[state,setState]=useState("idle"); // idle | asking | denied | unavailable | ready
+  const ask=()=>{
+    if(!navigator.geolocation){setState("unavailable");return;}
+    setState("asking");
+    navigator.geolocation.getCurrentPosition(
+      p=>{setPos({lat:p.coords.latitude,lng:p.coords.longitude});setState("ready");},
+      ()=>setState("denied"),
+      {enableHighAccuracy:false,timeout:10000,maximumAge:600000});
+  };
+  useEffect(()=>{
+    let off=false;
+    if(navigator.permissions&&navigator.permissions.query){
+      navigator.permissions.query({name:"geolocation"}).then(r=>{if(!off&&r.state==="granted") ask();}).catch(()=>{});
+    }
+    return()=>{off=true;};
+  },[]);
+  const located=listings.filter(hasCoords);
+  if(located.length===0) return null;   // no business has a map location yet
+  if(state==="ready"&&pos){
+    const near=located.map(l=>({...l,_km:haversineKm(pos,{lat:Number(l.lat),lng:Number(l.lng)})}))
+      .filter(l=>l._km<=30).sort((a,b)=>a._km-b._km).slice(0,6);
+    if(near.length===0) return <div className="section"><div style={{fontSize:12,color:"var(--sub)"}}>No listed businesses within 30 km of you yet.</div></div>;
+    return <ListingSection title="📍 Near You" items={near} section="nearby" savedSet={savedSet} onOpen={onOpen} onSave={onSave} onImpression={onImpression}/>;
+  }
+  const msg=state==="asking"?"Finding your location…":state==="denied"?"Location is turned off for this site":state==="unavailable"?"Location isn't available on this device":"Show businesses near me";
+  const sub=state==="denied"?"Allow it in your browser settings to see nearby businesses":"Your location stays on your device";
+  return(
+    <div className="section">
+      <button type="button" className="hm-loc" onClick={ask} disabled={state==="asking"||state==="unavailable"}>
+        <span style={{fontSize:20}} aria-hidden="true">📍</span><span>{msg}<small>{sub}</small></span>
+      </button>
+    </div>
+  );
+}
+
+function DiscoveryFeed({listings,userPrefs,saved,recentlyViewed,onOpen,onSave,onImpression,user}){
+  if(!listings||listings.length===0) return null;
+  const prefs=userPrefs||{interests:[],area:"",budget:null};
+  const savedSet=saved instanceof Set?saved:new Set(saved||[]);
+  const viewed=recentlyViewed||[];
+  const P={savedSet,onOpen,onSave,onImpression};
+  const mine=listings.filter(l=>savedSet.has(l.id)).slice(0,6);
+  // Small catalogue: one clear list (several thin sections would just repeat the same few businesses)
+  if(listings.length<8){
+    const featuredS=listings.filter(l=>l.top).slice(0,4);
+    const restS=scoreListings(listings.filter(l=>!l.top),prefs,savedSet,viewed);
+    return(
+      <>
+        <ListingSection title="⭐ Featured" items={featuredS} section="featured" {...P}/>
+        <ListingSection title="Businesses in Cairo" items={restS} section="all_businesses" {...P}/>
+        <NearbySection listings={listings} savedSet={savedSet} onOpen={onOpen} onSave={onSave} onImpression={onImpression}/>
+        <ListingSection title="🔖 Saved" items={mine} section="saved" {...P}/>
+      </>
+    );
+  }
+  // Larger catalogue: each business appears once across Featured → Recommended → Popular → Newly Added
+  const used=new Set();
+  const take=(arr,n)=>{const out=[];for(const x of arr){if(!used.has(x.id)){used.add(x.id);out.push(x);if(out.length>=n)break;}}return out;};
+  const featured=take(listings.filter(l=>l.top),4);
+  const popular=take([...listings].filter(l=>(l.review_count||0)>=1&&(l.rating||0)>=4).sort((a,b)=>(b.rating||0)-(a.rating||0)),6);
+  const newest=take(getNewListings(listings),6);
+  const recommended=user?take(scoreListings(listings,prefs,savedSet,viewed),6):[];
+  const recent=user?getContinueExploring(listings,viewed).slice(0,6):[];
+  return(
+    <>
+      <ListingSection title="⭐ Featured" items={featured} section="featured" {...P}/>
+      <ListingSection title="✦ Recommended for You" items={recommended} section="recommended" {...P}/>
+      <NearbySection listings={listings} savedSet={savedSet} onOpen={onOpen} onSave={onSave} onImpression={onImpression}/>
+      <ListingSection title="Popular in Cairo" items={popular} section="popular" {...P}/>
+      <ListingSection title="🆕 Newly Added" items={newest} section="newly_added" {...P}/>
+      <ListingSection title="🕘 Recently Viewed" items={recent} section="recently_viewed" {...P}/>
+      <ListingSection title="🔖 Saved" items={mine} section="saved" {...P}/>
+    </>
+  );
+}
 
 function MainApp({user,onLogout}){
   const[tab,setTab]=useState("home");
@@ -5052,6 +5283,7 @@ function MainApp({user,onLogout}){
   const[listings,setListings]=useState([]);
   const[listingsState,setListingsState]=useState("loading"); // loading | ready | error
   const[listingsTry,setListingsTry]=useState(0);
+  const[homeQ,setHomeQ]=useState("");
   const[qaList,setQaList]=useState(QA);
   const[universities,setUniversities]=useState(UNIVERSITIES); // starts with mock
   const t=T[lang];
@@ -5083,7 +5315,7 @@ function MainApp({user,onLogout}){
         rc:l.review_count||0,
         top:l.top||false,
         african:l.african_owned||false,
-        icon:l.icon||"🏢",
+        icon:l.icon||(CATS.find(x=>x.id===l.category)||CAT_OTHER).i,
         price:l.price||"",
         verified:l.verified||false,
         images:(Array.isArray(l.images)&&l.images.length>0)?l.images:(imgMap[l.business_account_id]||[]),
@@ -5178,10 +5410,10 @@ function MainApp({user,onLogout}){
   const NAV_LOCAL=[
     {id:"home",   label:t.home,      icon:NAV[0].icon},
     {id:"explore",label:t.explore,   icon:NAV[1].icon},
-    {id:"health", label:t.health||"Health", icon:NAV[2].icon||"🏥"},
+    {id:"health", label:t.health||"Health", icon:NAV.find(n=>n.id==="health").icon||"🏥"},
     {id:"requests",label:"Requests", icon:<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="20" height="20"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>},
-    {id:"groups", label:"Chat",      icon:"💬"},
-    {id:"profile",label:t.profile,   icon:NAV[6].icon},
+    {id:"groups", label:"Chat",      icon:NAV.find(n=>n.id==="chat").icon},
+    {id:"profile",label:t.profile,   icon:NAV.find(n=>n.id==="profile").icon},
   ];
   const[saved,setSaved]=useState(new Set());
   const[plan,setPlan]=useState("basic");
@@ -5189,6 +5421,20 @@ function MainApp({user,onLogout}){
   const[userPrefs,setUserPrefs]=useState({interests:[],area:"",budget:null});
   const[recentlyViewed,setRecentlyViewed]=useState([]);
   const[discoveryReady,setDiscoveryReady]=useState(false);
+
+  // Page background and browser chrome follow the app theme on phones
+  useEffect(()=>{
+    const root=document.documentElement;
+    root.classList.add("xr-app");
+    return()=>{root.classList.remove("xr-app","xr-dark");};
+  },[]);
+  useEffect(()=>{
+    document.documentElement.classList.toggle("xr-dark",!!dark);
+    const meta=document.querySelector('meta[name="theme-color"]');
+    const prev=meta?meta.getAttribute("content"):null;
+    if(meta) meta.setAttribute("content",dark?"#0C1810":"#FEFCF7");
+    return()=>{if(meta&&prev!==null) meta.setAttribute("content",prev);};
+  },[dark]);
 
   // Remember listings the user opens ("Continue Exploring")
   useEffect(()=>{
@@ -5310,7 +5556,7 @@ function MainApp({user,onLogout}){
     })) : [];
 
   const allListings = [...listings, ...universityListings];
-  const featuredHome = listings.filter(d=>d.top||d.verified).slice(0,4);
+  const featuredHome = listings.filter(d=>d.top).slice(0,4);
   const healthHome   = listings.filter(d=>d.cat==="health").slice(0,2);
   const foodHome     = listings.filter(d=>d.cat==="food"&&d.african).slice(0,2);
   const schoolsHome  = allListings.filter(d=>d.cat==="school").slice(0,2);
@@ -5379,74 +5625,33 @@ function MainApp({user,onLogout}){
         {/* ── HOME ── */}
         {tab==="home"&&(
           <div className="page-pad">
-            {/* Hero */}
-            <div className="hero">
-              <div className="pill">🌍 For Africans in Egypt</div>
-              <h1>Your <em>Home</em><br/>Away From<br/><strong>Home.</strong></h1>
-              <p className="hero-sub">Health, Food, Tourism, Housing and Schools — all verified, all in one place.</p>
-              <div className="hero-btns">
-                <button className="btn-g" onClick={()=>setTab("explore")}>Explore →</button>
-                <button className="btn-o" onClick={()=>setModal("arrive")}>Student Guide</button>
-              </div>
+            {/* Greeting + search */}
+            <div className="hm-top">
+              <div className="hm-hello">{user&&user.name?("Hi "+String(user.name).split(" ")[0]+" 👋"):"Welcome 👋"}</div>
+              <div className="hm-title">Find trusted services in Cairo</div>
+              <form className="hm-search" role="search" onSubmit={e=>{e.preventDefault();setSrch(homeQ.trim());setCat("all");setTab("explore");}}>
+                <span aria-hidden="true">🔍</span>
+                <input type="search" inputMode="search" enterKeyHint="search" value={homeQ} onChange={e=>setHomeQ(e.target.value)}
+                  placeholder="Search housing, doctors, food, schools…" aria-label="Search businesses"/>
+                {homeQ&&<button type="button" className="hm-clear" aria-label="Clear search" onClick={()=>setHomeQ("")}>×</button>}
+                <button type="submit" className="hm-go">Search</button>
+              </form>
             </div>
 
-            {/* Stats */}
-            <div className="stats-row">
-              <div className="stat"><div className="stat-n">{listingsState==="ready"?listings.length+"+":"–"}</div><div className="stat-l">Listings</div></div>
-              <div className="stat"><div className="stat-n">{listingsState==="ready"?listings.filter(d=>d.verified).length+"+":"–"}</div><div className="stat-l">Verified</div></div>
-              <div className="stat"><div className="stat-n">{listingsState==="ready"?new Set(listings.map(d=>d.cat).filter(Boolean)).size:"–"}</div><div className="stat-l">Categories</div></div>
-            </div>
-
-            {/* Search */}
-            <div className="search-wrap">
-              <div className="search-box">
-                <span style={{fontSize:14}}>🔍</span>
-                <input placeholder="Search health, food, housing, schools…" onClick={()=>setTab("explore")} readOnly/>
-                <button className="search-go" onClick={()=>setTab("explore")}>Go</button>
-              </div>
-            </div>
-
-            {/* Onboarding checklist */}
-            {!checklistDismissed&&(
-              <OnboardingChecklist
-                onDismiss={dismissChecklist}
-                steps={[
-                  {label:"Complete your profile",complete:!!(userProfile?.bio||userProfile?.phone||userProfile?.avatarUrl),onClick:()=>setEditProfileOpen(true)},
-                  {label:"Save your first listing",complete:saved.size>0,onClick:()=>setTab("explore")},
-                  {label:"Post your first question",complete:qDone,onClick:()=>setTab("community")},
-                  {label:"Join our Telegram community",complete:telegramClicked,onClick:()=>{markTelegramJoined();window.open(TELEGRAM_URL,"_blank");}},
-                ]}
-              />
-            )}
-
-            {/* 5 Main Categories */}
-            <div className="section">
-              <div className="sec-head"><div className="sec-title">What do you need?</div></div>
-              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:10}}>
-                {[
-                  {id:"health", i:"🏥",l:"Health",   sub:"Clinics · Doctors · Labs",    c:"#C0392B"},
-                  {id:"food",   i:"🍲",l:"Food",     sub:"African · Restaurants · Catering",c:"#0A6B3E"},
-                  {id:"travel", i:"✈️",l:"Tourism",  sub:"Tours · Flights · Transfers",  c:"#2471A3"},
-                  {id:"housing",i:"🏠",l:"Housing",  sub:"Rooms · Flats · Student",      c:"#E67E22"},
-                ].map(cat=>(
-                  <button key={cat.id} onClick={()=>{setTab("explore");setCat(cat.id);}}
-                    style={{padding:"14px 12px",borderRadius:14,border:"1.5px solid",borderColor:cat.c+"30",background:cat.c+"0D",textAlign:"left",cursor:"pointer",transition:"all 0.15s"}}>
-                    <div style={{fontSize:26,marginBottom:5}}>{cat.i}</div>
-                    <div style={{fontFamily:"'Fraunces',serif",fontWeight:800,fontSize:14,color:"var(--txt)",marginBottom:2}}>{cat.l}</div>
-                    <div style={{fontSize:9,color:"var(--sub)",lineHeight:1.4}}>{cat.sub}</div>
+            {/* Categories */}
+            <div className="section" style={{paddingTop:6}}>
+              <div className="hm-cats" role="list" aria-label="Browse categories">
+                {CATS.filter(x=>x.id!=="all").map(x=>(
+                  <button key={x.id} type="button" role="listitem" className="hm-cat" onClick={()=>{setSrch("");setCat(x.id);setTab("explore");}}>
+                    <span className="hm-cat-ic" style={{background:`${x.c}1f`}} aria-hidden="true">{x.i}</span>
+                    <span className="hm-cat-l">{x.l}</span>
                   </button>
                 ))}
               </div>
-              {/* Schools — full width */}
-              <button onClick={()=>{setTab("explore");setCat("school");}}
-                style={{width:"100%",padding:"14px 16px",borderRadius:14,border:"1.5px solid rgba(142,68,173,0.25)",background:"rgba(142,68,173,0.07)",textAlign:"left",cursor:"pointer",display:"flex",alignItems:"center",gap:14}}>
-                <div style={{width:46,height:46,borderRadius:12,background:"rgba(142,68,173,0.12)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24,flexShrink:0}}>🎓</div>
-                <div style={{flex:1}}>
-                  <div style={{fontFamily:"'Fraunces',serif",fontWeight:800,fontSize:15,color:"var(--txt)",marginBottom:3}}>Schools & Admission</div>
-                  <div style={{fontSize:10,color:"var(--sub)",lineHeight:1.5}}>Admission Agencies · Universities · Arabic Language Schools (Sheikh Zayed & more)</div>
-                </div>
-                <span style={{color:"var(--sub)",fontSize:18,flexShrink:0}}>→</span>
-              </button>
+              <div className="hm-chips">
+                <button type="button" className="hm-chip" onClick={()=>setModal("arrive")}>🎓 Student guide</button>
+                <button type="button" className="hm-chip" onClick={()=>setModal("avoid")}>⚠️ What to avoid</button>
+              </div>
             </div>
 
             {listingsState==="loading"&&<ListingsSkeleton/>}
@@ -5465,74 +5670,24 @@ function MainApp({user,onLogout}){
               user={user}
             />
 
-            {/* Featured listings */}
-            {featuredHome.length>0&&(
-            <div className="section">
-              <div className="sec-head">
-                <div className="sec-title">⭐ Featured</div>
-                <span className="sec-link" onClick={()=>setTab("explore")}>See all</span>
-              </div>
-              <div className="listing-grid">
-                {featuredHome.map(item=>(
-                  <Card key={item.id} item={item} onOpen={onOpen} saved={saved.has(item.id)} onSave={toggleSave}/>
-                ))}
-              </div>
-            </div>
+            {/* Onboarding checklist */}
+            {!checklistDismissed&&(
+              <OnboardingChecklist
+                onDismiss={dismissChecklist}
+                steps={[
+                  {label:"Complete your profile",complete:!!(userProfile?.bio||userProfile?.phone||userProfile?.avatarUrl),onClick:()=>setEditProfileOpen(true)},
+                  {label:"Save your first listing",complete:saved.size>0,onClick:()=>setTab("explore")},
+                  {label:"Post your first question",complete:qDone,onClick:()=>setTab("community")},
+                  {label:"Join our Telegram community",complete:telegramClicked,onClick:()=>{markTelegramJoined();window.open(TELEGRAM_URL,"_blank");}},
+                ]}
+              />
             )}
 
-            {/* Health section */}
-            {healthHome.length>0&&(
+            {/* Business call to action */}
             <div className="section">
-              <div className="sec-head">
-                <div className="sec-title">🏥 Health</div>
-                <span className="sec-link" onClick={()=>{setTab("health");}}>Health Assistant →</span>
-              </div>
-              <div className="listing-grid">
-                {healthHome.map(item=>(
-                  <Card key={item.id} item={item} onOpen={onOpen} saved={saved.has(item.id)} onSave={toggleSave}/>
-                ))}
-              </div>
-            </div>
-            )}
-
-            {/* African Food */}
-            {foodHome.length>0&&(
-            <div className="section">
-              <div className="sec-head">
-                <div className="sec-title">🍲 African Food</div>
-                <span className="sec-link" onClick={()=>{setTab("explore");setCat("food");}}>See all</span>
-              </div>
-              <div className="listing-grid">
-                {foodHome.map(item=>(
-                  <Card key={item.id} item={item} onOpen={onOpen} saved={saved.has(item.id)} onSave={toggleSave}/>
-                ))}
-              </div>
-            </div>
-            )}
-
-            {/* Schools & Admission */}
-            {schoolsHome.length>0&&(
-            <div className="section">
-              <div className="sec-head">
-                <div className="sec-title">🎓 Schools & Admission</div>
-                <span className="sec-link" onClick={()=>{setTab("explore");setCat("school");}}>See all</span>
-              </div>
-              <div className="listing-grid">
-                {schoolsHome.map(item=>(
-                  <Card key={item.id} item={item} onOpen={onOpen} saved={saved.has(item.id)} onSave={toggleSave}/>
-                ))}
-              </div>
-            </div>
-            )}
-
-            {/* Avoid scams banner */}
-            <div className="section">
-              <div style={{background:"var(--sand)",borderRadius:12,padding:13,display:"flex",gap:10,alignItems:"center",cursor:"pointer",border:"1.5px dashed var(--bdr)"}} onClick={()=>setModal("avoid")}>
-                <span style={{fontSize:20}}>⚠️</span>
-                <div>
-                  <div style={{fontWeight:700,fontSize:12,marginBottom:2}}>What to Avoid in Egypt</div>
-                  <div style={{fontSize:11,color:"var(--sub)"}}>Fake agencies, scams & tourist traps</div>
-                </div>
+              <div className="hm-cta">
+                <div><b>Own a business in Cairo?</b><span>List it on Xairod and reach Africans looking for trusted services.</span></div>
+                <a className="hm-cta-btn" href="https://business.xairod.com" target="_blank" rel="noopener noreferrer">List your business</a>
               </div>
             </div>
           </div>
@@ -6074,7 +6229,18 @@ export default function App(){
         }
         recordActivity(); // reset timer on successful login
         try{
-          const{data:p}=await supabase.from("profiles").select("*").eq("id",session.user.id).single();
+          let{data:p}=await supabase.from("profiles").select("*").eq("id",session.user.id).maybeSingle();
+          let justCreated=false;
+          if(!p){
+            // First sign-in (for example with Google): create their profile and welcome them
+            justCreated=true;
+            const md=session.user.user_metadata||{};
+            const nm=md.full_name||md.name||String(session.user.email||"").split("@")[0];
+            const row={id:session.user.id,name:nm,email:session.user.email,city:"Cairo, Egypt",role:"Student",plan:"basic",avatar_url:md.avatar_url||md.picture||null};
+            const{data:created,error:createErr}=await supabase.from("profiles").upsert(row).select().maybeSingle();
+            p=created||row;
+            if(!createErr) sendWelcomeOnce(session.user.id,session.user.email,nm);
+          }
           setUser({
             id:session.user.id,
             email:session.user.email,
@@ -6087,7 +6253,8 @@ export default function App(){
             isAdmin:p?.is_admin===true,
             plan:p?.plan||"basic"
           });
-          setScreen("app");
+          const needsOnboarding=justCreated||(Object.prototype.hasOwnProperty.call(p,"onboarding_completed")&&!p.onboarding_completed);
+          setScreen(needsOnboarding?"preferences":"app");
         }catch(e){
           // Profile fetch failed — session exists but profile not loaded
           // Still log them in with basic info rather than kicking them out
