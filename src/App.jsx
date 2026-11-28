@@ -1,6 +1,7 @@
 /* eslint-disable */
 import React, { useState, useEffect, useRef, createContext, useContext } from "react";
 import { createClient } from "@supabase/supabase-js";
+import { createPortal } from "react-dom";
 import PWAInstallButton from './PWAInstallButton';
 
 const supabase = createClient(
@@ -87,7 +88,7 @@ const devLog=isDev?console.log:()=>{};
 const devWarn=isDev?console.warn:()=>{};
 // Only allow http(s) links from user-supplied URLs (blocks javascript:/data: injection)
 const safeHref=(u)=>{try{const x=new URL(String(u||""),window.location.origin);return(x.protocol==="https:"||x.protocol==="http:")?x.href:"#";}catch(e){return "#";}};
-const XAIROD_BUILD="v15.0 · 2 Nov 2026";
+const XAIROD_BUILD="v15.2 · 2 Nov 2026";
 try{console.info("Xairod build",XAIROD_BUILD);}catch(_e){devWarn("non-fatal:",_e&&_e.message);}
 
 // ── ORIGINAL APP CONSTANTS (restored from v13) ──
@@ -1129,7 +1130,91 @@ function DirectMessagesScreen({user,onOpenRoom}){
 // ════════════════════════════════════════════════════════════════════════════
 // MY REQUESTS SCREEN — user sees requests, quotes, accepts deals, enters code
 // ════════════════════════════════════════════════════════════════════════════
-function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoToChat}){
+// ── PAYMENT TRACKER: Paid → business delivers → you confirm → money sent to the business ──
+function PaymentTracker({booking:bk,req,user,onChat,onChanged}){
+  const[busy,setBusy]=useState(false);
+  const[msg,setMsg]=useState("");
+  const[report,setReport]=useState(false);
+  const[reason,setReason]=useState("");
+  const st=bk.payout_status||"held";
+  const amount=(Number(bk.gross_amount)||0).toLocaleString()+" "+(bk.currency||"NGN");
+  const businessSaysDone=bk.status==="awaiting_confirmation";
+  const released=st==="released"||st==="paid_out";
+  const fmtD=(d)=>d?new Date(d).toLocaleDateString():"";
+  const step=(done,title,sub)=>(
+    <div style={{display:"flex",gap:10,alignItems:"flex-start",padding:"5px 0"}}>
+      <div aria-hidden="true" style={{width:20,height:20,borderRadius:"50%",flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:800,background:done?"var(--g)":"transparent",color:done?"#fff":"var(--sub)",border:done?"none":"1.5px solid var(--bdr)"}}>{done?"✓":""}</div>
+      <div><div style={{fontSize:12,fontWeight:700,color:done?"var(--txt)":"var(--sub)"}}>{title}</div>{sub&&<div style={{fontSize:11,color:"var(--sub)",lineHeight:1.5}}>{sub}</div>}</div>
+    </div>);
+  const releaseNow=async()=>{
+    if(!window.confirm("Release "+amount+" to the business?\n\nOnly do this if the service has been delivered and you have received your agreement and documents.")) return;
+    setBusy(true);setMsg("");
+    const{data,error}=await supabase.rpc("release_booking",{p_booking:bk.id});
+    setBusy(false);
+    if(error||!data){setMsg(/under review/i.test((error&&error.message)||"")?"This payment is under review by Xairod.":"We couldn't release the payment right now. Please try again.");return;}
+    // tell the business (best-effort emails)
+    (async()=>{try{
+      const{data:ba}=await supabase.from("business_accounts").select("email,name").eq("id",bk.business_id).maybeSingle();
+      if(ba&&ba.email) sendEmail(ba.email,"payment_released",{biz_name:ba.name||"Business",customer_name:(user&&user.name)||"Customer",service:req.listing_name||"Service",amount:String(bk.gross_amount||0),payout:String(bk.payout_amount||0)});
+      sendEmail(user&&user.email,"booking_confirmed",{name:(user&&user.name)||"Customer",service:req.listing_name||"Service",amount:String(bk.gross_amount||0),ref:req.ref||""});
+    }catch(e){}})();
+    setMsg("✅ Payment released to the business. Thank you!");
+    if(onChanged) onChanged();
+  };
+  const sendProblem=async()=>{
+    setBusy(true);setMsg("");
+    const{data,error}=await supabase.rpc("report_booking_problem",{p_booking:bk.id,p_reason:reason});
+    setBusy(false);
+    if(error||!data){setMsg(/describe/i.test((error&&error.message)||"")?"Please describe the problem (a few words).":"We couldn't send your report. Please try again.");return;}
+    setReport(false);setReason("");setMsg("⚠️ Reported. Xairod is reviewing it and your payment stays on hold.");
+    if(onChanged) onChanged();
+  };
+  return(
+    <div style={{background:"var(--card)",border:"1.5px solid var(--bdr)",borderRadius:12,padding:"12px 13px",marginTop:8}} aria-label="Payment progress">
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+        <div style={{fontSize:10,fontWeight:800,color:"var(--g)",textTransform:"uppercase",letterSpacing:0.5}}>
+          {st==="paid_out"?"💸 Paid to the business":st==="released"?"✅ Released":st==="disputed"?"⚠️ Under review":"🔒 Payment held safely"}
+        </div>
+        <div style={{fontSize:13,fontWeight:800}}>{amount}</div>
+      </div>
+      {step(true,"Payment received","Held safely by Xairod · "+fmtD(bk.paid_at))}
+      {step(businessSaysDone||released,"Business delivers & shares your agreement and documents",businessSaysDone&&!released?"The business says the service is complete":"Check your chat for the agreement and any documents")}
+      {step(released,"You confirm the service is done",released?("Confirmed "+fmtD(bk.released_at)):"Tap the button below when everything is delivered")}
+      {step(st==="paid_out","Money sent to the business's bank account",st==="paid_out"?("Sent "+fmtD(bk.paid_out_at)+(bk.payout_reference?" · Ref "+bk.payout_reference:"")):(released?"Xairod is sending the transfer":""))}
+      {st==="disputed"&&(
+        <div role="status" style={{marginTop:8,fontSize:11,color:"#C0392B",background:"rgba(192,57,43,0.07)",borderRadius:9,padding:"8px 10px",lineHeight:1.5}}>
+          You reported a problem{bk.dispute_reason?": “"+bk.dispute_reason+"”":""}. The payment stays on hold until Xairod has reviewed it.
+        </div>)}
+      {st==="held"&&(
+        <div style={{marginTop:10}}>
+          <button type="button" onClick={releaseNow} disabled={busy}
+            style={{width:"100%",padding:"13px",borderRadius:10,border:"none",background:"var(--g)",color:"#fff",fontFamily:"'Outfit',sans-serif",fontWeight:800,fontSize:14,cursor:busy?"default":"pointer",opacity:busy?0.7:1,marginBottom:8}}>
+            {busy?"Please wait…":"✅ Service completed — release payment"}
+          </button>
+          {!report?(
+            <div style={{display:"flex",gap:8}}>
+              <button type="button" onClick={()=>onChat&&onChat()} style={{flex:1,padding:"10px",borderRadius:10,border:"1.5px solid var(--bdr)",background:"var(--card)",color:"var(--g)",fontFamily:"'Outfit',sans-serif",fontWeight:700,fontSize:12,cursor:"pointer"}}>💬 Open chat</button>
+              <button type="button" onClick={()=>setReport(true)} style={{flex:1,padding:"10px",borderRadius:10,border:"1.5px solid rgba(192,57,43,0.3)",background:"rgba(192,57,43,0.05)",color:"#C0392B",fontFamily:"'Outfit',sans-serif",fontWeight:700,fontSize:12,cursor:"pointer"}}>⚠️ Report a problem</button>
+            </div>
+          ):(
+            <div>
+              <textarea value={reason} onChange={e=>setReason(e.target.value)} rows={3} placeholder="What went wrong? (e.g. the place is not as described)" aria-label="Describe the problem"
+                style={{width:"100%",padding:"9px 11px",borderRadius:9,border:"1.5px solid rgba(192,57,43,0.3)",background:"var(--card)",color:"var(--txt)",fontFamily:"'Outfit',sans-serif",fontSize:12,resize:"none",marginBottom:6}}/>
+              <div style={{display:"flex",gap:8}}>
+                <button type="button" onClick={()=>{setReport(false);setReason("");}} style={{flex:1,padding:"9px",borderRadius:9,border:"1.5px solid var(--bdr)",background:"var(--card)",color:"var(--sub)",fontFamily:"'Outfit',sans-serif",fontWeight:700,fontSize:12,cursor:"pointer"}}>Cancel</button>
+                <button type="button" onClick={sendProblem} disabled={busy} style={{flex:2,padding:"9px",borderRadius:9,border:"none",background:"#C0392B",color:"#fff",fontFamily:"'Outfit',sans-serif",fontWeight:800,fontSize:12,cursor:"pointer"}}>Send report & hold payment</button>
+              </div>
+            </div>
+          )}
+          <div style={{fontSize:10,color:"var(--sub)",marginTop:8,lineHeight:1.5}}>Your money is only released to the business after you confirm. {businessSaysDone?"The business has marked the job complete — if you don't reply, it is released automatically after 7 days.":""}</div>
+        </div>
+      )}
+      {msg&&<div role="status" style={{marginTop:8,fontSize:12,fontWeight:700,color:msg.startsWith("✅")?"var(--g)":"#C0392B"}}>{msg}</div>}
+    </div>
+  );
+}
+
+function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoToChat,autoPay,onAutoPayDone}){
   const[filter,setFilter]=useState("all");
   const[quotes,setQuotes]=useState([]);
   const[confCode,setConfCode]=useState({});
@@ -1163,6 +1248,31 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
   const[payError,setPayError]=useState("");
   const paystackReady=usePaystack();
 
+  // This customer's bookings (so a paid request shows its payment progress and the release button)
+  const[bookingsByReq,setBookingsByReq]=useState({});
+  const loadBookings=async()=>{
+    if(!user||!user.id) return;
+    const{data}=await supabase.from("bookings").select("*").eq("user_id",user.id);
+    const map={};(data||[]).forEach(b=>{if(b.request_id) map[b.request_id]=b;});
+    setBookingsByReq(map);
+  };
+  useEffect(()=>{loadBookings();},[requests]); // eslint-disable-line
+
+  // After "Reserve & pay": accept the pre-priced quote and open the payment sheet straight away
+  const autoPayStarted=useRef(false);
+  useEffect(()=>{
+    if(!autoPay||autoPayStarted.current) return;
+    const req=(requests||[]).find(r=>r.id===autoPay.requestId);
+    const q=req&&(req.quotes||[]).find(x=>x.status==="pending");
+    if(!req||!q) return;
+    autoPayStarted.current=true;
+    (async()=>{
+      await acceptQuote(req,q,{stay:true});
+      setPaymentModal({req:{...req,status:"in_progress"},quote:{...q,status:"accepted"}});
+      if(onAutoPayDone) onAutoPayDone();
+    })();
+  },[autoPay,requests]); // eslint-disable-line
+
   // Show subtle loading indicator inside the screen
   if(reqLoading) return(
     <div style={{padding:"60px 20px",textAlign:"center"}}>
@@ -1171,7 +1281,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
     </div>
   );
 
-  const acceptQuote=async(req,quote)=>{
+  const acceptQuote=async(req,quote,opts)=>{
     if(!user) return;
     try{
       // 1. Accept quote — status in_progress, no payment yet
@@ -1249,7 +1359,9 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
       // Open the chat — use existing room id or the request id
       const finalRoomId=req.id;
       // Navigate to chat — setTab lives in parent, use callback
-      if(onGoToChat){
+      if(opts&&opts.stay){
+        // reserve-and-pay: stay on this screen, the payment sheet opens next
+      } else if(onGoToChat){
         onGoToChat(finalRoomId);
       } else {
         window._pendingRoomId=finalRoomId;
@@ -1436,8 +1548,11 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
       setConfMsg({...confMsg,[req.id]:"❌ Invalid code. Check the code from the business."});
       setConfLoading({...confLoading,[req.id]:false});return;
     }
-    await supabase.from("bookings").update({status:"completed",completed_at:new Date().toISOString()}).eq("id",booking.id);
-    await supabase.from("service_requests").update({status:"completed"}).eq("id",req.id);
+    const{error:relErr}=await supabase.rpc("release_booking",{p_booking:booking.id});
+    if(relErr){
+      setConfMsg({...confMsg,[req.id]:"? We couldn't release the payment right now. Please try again."});
+      setConfLoading({...confLoading,[req.id]:false});return;
+    }
 
     // Notify business — payment released
     (async()=>{
@@ -1452,7 +1567,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
             metadata:{booking_id:booking.id,amount:booking.payout_amount}
           });
           // Email business
-          sendEmail(bizAcct.email,"new_booking",{
+          sendEmail(bizAcct.email,"payment_released",{
             biz_name:bizAcct.name||"Business",
             customer_name:user?.name||"Customer",
             service:req.listing_name||"Service",
@@ -1619,7 +1734,8 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
             {/* In progress — show Pay if unpaid, or chat/status if paid */}
             {req.status==="in_progress"&&(()=>{
               const matchedQuote=quotes.find(q=>q.request_id===req.id&&q.status==="accepted");
-              const isPaid=req.payment_status==="paid"||req.payment_ref;
+              const bk=bookingsByReq[req.id];
+              const isPaid=req.payment_status==="paid"||req.payment_ref||(bk&&bk.payment_status==="paid");
               if(!isPaid&&matchedQuote){
                 return(
                   <div>
@@ -1643,6 +1759,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
                   </div>
                 );
               }
+              if(bk&&bk.payment_status==="paid") return null;   // the payment tracker below replaces this note
               return(
                 <div style={{background:"rgba(142,68,173,0.08)",border:"1px solid rgba(142,68,173,0.15)",borderRadius:10,padding:"11px 13px",display:"flex",gap:8,alignItems:"flex-start"}}>
                   <span style={{fontSize:18,flexShrink:0}}>⚡</span>
@@ -1654,8 +1771,13 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
               );
             })()}
 
+            {bookingsByReq[req.id]&&bookingsByReq[req.id].payment_status==="paid"&&(
+              <PaymentTracker booking={bookingsByReq[req.id]} req={req} user={user}
+                onChat={()=>onGoToChat&&onGoToChat(req.chat_room_id||req.id)} onChanged={()=>{loadBookings();if(onRefresh) onRefresh();}}/>
+            )}
+
             {/* Needs confirmation code */}
-            {needsCode&&(
+            {needsCode&&!(bookingsByReq[req.id]&&bookingsByReq[req.id].payment_status==="paid")&&(
               <div style={{background:"rgba(192,57,43,0.07)",border:"1.5px solid rgba(192,57,43,0.2)",borderRadius:12,padding:"13px 14px"}}>
                 <div style={{fontSize:11,fontWeight:800,color:"#C0392B",marginBottom:4}}>🔑 Enter Confirmation Code</div>
                 <div style={{fontSize:11,color:"var(--sub)",marginBottom:10,lineHeight:1.5}}>The business has completed your service and sent you a 6-digit code. Enter it below to confirm and release their payment.</div>
@@ -3639,7 +3761,157 @@ function Card({item,onOpen,saved,onSave,onImpression}){
   );
 }
 
-function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
+// ── OPTIONS (apartments, houses, services) WITH PHOTOS, LOCATION AND PRICE ──────────
+const fmtPrice=(n,cur)=>(Number(n)||0).toLocaleString()+" "+(cur||"NGN");
+
+function OptionCard({svc,cat,onOpen}){
+  const imgs=Array.isArray(svc.images)?svc.images.filter(u=>typeof u==="string"):[];
+  return(
+    <div className="xc" role="button" tabIndex={0} aria-label={svc.name+", "+fmtPrice(svc.price,svc.currency)}
+      onClick={onOpen} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();onOpen();}}}>
+      <div className="xc-media" style={{background:`${cat.c}18`}}>
+        <SafeImg src={imgs[0]} alt="" fallback={<span aria-hidden="true">{cat.i}</span>}
+          style={{width:"100%",height:"100%",objectFit:"cover",display:"block"}}/>
+        {imgs.length>1&&<span className="xc-feat" style={{background:"rgba(0,0,0,0.6)"}}>{imgs.length} photos</span>}
+      </div>
+      <div className="xc-body">
+        <div className="xc-name">{svc.name}</div>
+        {svc.location&&<div className="xc-sub">📍 {svc.location}</div>}
+        {svc.description&&<div className="xc-desc">{shortText(svc.description,90)}</div>}
+        <div className="xc-foot">
+          <span className="xc-rate"><b style={{fontSize:14,color:"var(--g)"}}>{fmtPrice(svc.price,svc.currency)}</b></span>
+          <span className="xc-more">View ›</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Full view of one option: gallery, location, price, and the Reserve & pay button.
+// The price shown here is only for display — the server uses the price stored in the database.
+function PriceBreakdown({pb}){
+  const row=(label,val,bold)=>(
+    <div style={{display:"flex",justifyContent:"space-between",fontSize:12,padding:"3px 0",fontWeight:bold?800:500,color:bold?"var(--txt)":"var(--sub)"}}>
+      <span>{label}</span><span>{fmtPrice(val,pb.currency)}</span>
+    </div>);
+  const hasParts=(Number(pb.insurance)>0)||(Number(pb.agency)>0);
+  return(
+    <div style={{background:"var(--sand)",borderRadius:12,padding:"10px 12px",margin:"0 0 12px"}} aria-label="Price breakdown">
+      {hasParts?<>
+        {Number(pb.rent)>0&&row("House / main price",pb.rent)}
+        {Number(pb.insurance)>0&&row("Insurance",pb.insurance)}
+        {Number(pb.agency)>0&&row("Agency / service fee",pb.agency)}
+      </>:row("Price",pb.base)}
+      {Number(pb.customer_fee)>0&&row("Xairod service fee ("+Number(pb.customer_fee_pct)+"%)",pb.customer_fee)}
+      <div style={{borderTop:"1px solid var(--bdr)",marginTop:5,paddingTop:5}}>{row("Total to pay now",pb.total,true)}</div>
+    </div>
+  );
+}
+
+function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
+  const[idx,setIdx]=useState(0);
+  const[busy,setBusy]=useState(false);
+  const[err,setErr]=useState("");
+  const[pb,setPb]=useState(null);   // exact amounts, calculated by the server
+  useEffect(()=>{
+    let off=false;
+    supabase.rpc("service_price_breakdown",{p_service:svc.id}).then(({data,error})=>{if(!off&&!error&&data&&data.total) setPb(data);});
+    return()=>{off=true;};
+  },[svc.id]);
+  const total=pb?pb.total:svc.price, cur=pb?pb.currency:svc.currency;
+  const cat=CATS.find(x=>x.id===item.cat)||CAT_OTHER;
+  const imgs=Array.isArray(svc.images)?svc.images.filter(u=>typeof u==="string"):[];
+  const mapUrl=svc.location?"https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(svc.location+(item.city?", "+item.city:"")):null;
+  const reserve=async()=>{
+    setErr("");setBusy(true);
+    const{data,error}=await supabase.rpc("request_service",{p_service:svc.id,p_note:null});
+    setBusy(false);
+    if(error||!data||!data.request_id){
+      const msg=String((error&&error.message)||"");
+      setErr(/no longer available/i.test(msg)?"Sorry, this option was just taken or hidden by the business."
+        :/own listing/i.test(msg)?"You can't reserve your own listing."
+        :"We couldn't reserve this online right now. You can still send the business a request.");
+      return;
+    }
+    trackEvent("service_reserved",{listingId:item.id,serviceId:svc.id});
+    onRequested(data.request_id);
+  };
+  const sheet=(
+    <div className="modal-bg" style={{zIndex:120}} onClick={onClose}>
+      <div className="modal-sheet" onClick={e=>e.stopPropagation()} role="dialog" aria-label={svc.name}>
+        <div className="modal-handle"/>
+        {imgs.length>0?(
+          <div style={{position:"relative",margin:"0 -20px 10px",height:220,background:"var(--sand)",overflow:"hidden"}}
+            onClick={()=>{if(imgs.length>1) setIdx((idx+1)%imgs.length);}}>
+            <SafeImg key={imgs[idx]} src={imgs[idx]} alt={svc.name} eager style={{width:"100%",height:"100%",objectFit:"cover"}}
+              fallback={<div style={{width:"100%",height:"100%",display:"flex",alignItems:"center",justifyContent:"center",fontSize:46,background:`${cat.c}18`}}>{cat.i}</div>}/>
+            {imgs.length>1&&<div style={{position:"absolute",top:10,right:10,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:700,padding:"3px 8px",borderRadius:10}}>{idx+1}/{imgs.length}</div>}
+          </div>
+        ):(
+          <div style={{margin:"0 -20px 10px",height:110,display:"flex",alignItems:"center",justifyContent:"center",fontSize:46,background:`${cat.c}18`}}>{cat.i}</div>
+        )}
+        {imgs.length>1&&(
+          <div style={{display:"flex",gap:6,overflowX:"auto",margin:"0 0 12px",paddingBottom:2}}>
+            {imgs.map((u,i)=>(
+              <button key={u} type="button" aria-label={"Photo "+(i+1)} onClick={()=>setIdx(i)}
+                style={{flex:"0 0 56px",height:42,padding:0,borderRadius:8,overflow:"hidden",cursor:"pointer",background:"var(--sand)",border:i===idx?"2px solid var(--g)":"2px solid transparent"}}>
+                <SafeImg src={u} alt="" style={{width:"100%",height:"100%",objectFit:"cover",display:"block"}}/>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="modal-title" style={{marginBottom:2}}>{svc.name}</div>
+        <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--g)",margin:"2px 0 8px"}}>{fmtPrice(total,cur)}</div>
+        {pb&&<PriceBreakdown pb={pb}/>}
+        {svc.location&&(
+          <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:13,color:"var(--txt)",marginBottom:10}}>
+            <span>📍 {svc.location}</span>
+            <a href={mapUrl} target="_blank" rel="noopener noreferrer" style={{color:"var(--g)",fontWeight:700,fontSize:12}}>Open in Maps</a>
+          </div>
+        )}
+        {svc.description&&<p style={{fontSize:13,color:"var(--sub)",lineHeight:1.65,marginBottom:12,whiteSpace:"pre-line"}}>{svc.description}</p>}
+        <div style={{fontSize:11,color:"var(--sub)",lineHeight:1.6,background:"var(--sand)",borderRadius:10,padding:"9px 11px",marginBottom:12}}>
+          🔒 Your payment is held safely by Xairod and only released to the business after you confirm the service is delivered.
+        </div>
+        {err&&<div role="alert" style={{fontSize:12,color:"#C0392B",background:"rgba(192,57,43,0.08)",borderRadius:10,padding:"9px 11px",marginBottom:10}}>{err}</div>}
+        <button type="button" onClick={reserve} disabled={busy}
+          style={{width:"100%",background:"var(--g)",color:"white",border:"none",borderRadius:12,padding:"14px",fontFamily:"'Outfit',sans-serif",fontSize:14,fontWeight:800,cursor:busy?"default":"pointer",marginBottom:8,opacity:busy?0.7:1}}>
+          {busy?"Reserving…":"Reserve & pay "+fmtPrice(total,cur)}
+        </button>
+        <button type="button" onClick={onAsk}
+          style={{width:"100%",background:"var(--card)",color:"var(--g)",border:"1.5px solid var(--bdr)",borderRadius:12,padding:"11px",fontFamily:"'Outfit',sans-serif",fontSize:13,fontWeight:700,cursor:"pointer",marginBottom:6}}>
+          Ask the business a question first
+        </button>
+      </div>
+    </div>
+  );
+  return createPortal(sheet,document.querySelector(".app")||document.body);
+}
+
+function ServiceOptions({item,onClose,onConnect,onRequested}){
+  const[opts,setOpts]=useState(null);
+  const[open,setOpen]=useState(null);
+  const cat=CATS.find(x=>x.id===item.cat)||CAT_OTHER;
+  useEffect(()=>{
+    let off=false;
+    if(!item||!item.business_account_id){setOpts([]);return;}
+    supabase.from("services").select("*").eq("business_id",item.business_account_id).eq("available",true).order("created_at",{ascending:false})
+      .then(({data,error})=>{if(!off) setOpts(error?[]:(data||[]).filter(s=>s.available!==false&&Number(s.price)>0));});
+    return()=>{off=true;};
+  },[item&&item.id]); // eslint-disable-line
+  if(!opts||opts.length===0) return null;
+  return(
+    <div style={{margin:"4px 0 14px"}}>
+      <div style={{fontFamily:"'Fraunces',serif",fontSize:15,fontWeight:700,marginBottom:10}}>{item.cat==="housing"?"Available places":"Available options"}</div>
+      {opts.map(s=><OptionCard key={s.id} svc={s} cat={cat} onOpen={()=>{trackEvent("service_opened",{listingId:item.id,serviceId:s.id});setOpen(s);}}/>)}
+      {open&&<ServiceSheet svc={open} item={item} onClose={()=>setOpen(null)}
+        onAsk={()=>{setOpen(null);onConnect(item);onClose();}}
+        onRequested={(rid)=>{setOpen(null);if(onRequested) onRequested(rid);}}/>}
+    </div>
+  );
+}
+
+function DetailModal({item,onClose,saved,onSave,lang,onConnect,onServiceRequested}){
   const[rv,setRv]=useState("");
   const[rs,setRs]=useState(5);
   const[done,setDone]=useState(false);
@@ -3752,6 +4024,8 @@ function DetailModal({item,onClose,saved,onSave,lang,onConnect}){
             </div>
           </div>
         )}
+
+        <ServiceOptions item={item} onClose={onClose} onConnect={onConnect} onRequested={onServiceRequested}/>
 
         {/* F-081 — Get Directions (Google Maps) */}
         <button onClick={openDirections} style={{width:"100%",background:"var(--card)",border:"1.5px solid var(--bdr)",color:"var(--g)",borderRadius:11,padding:"11px",fontFamily:"'Outfit',sans-serif",fontSize:13,fontWeight:700,cursor:"pointer",marginBottom:10,display:"flex",alignItems:"center",justifyContent:"center",gap:7}}>
@@ -5284,6 +5558,16 @@ function MainApp({user,onLogout}){
   const[listingsState,setListingsState]=useState("loading"); // loading | ready | error
   const[listingsTry,setListingsTry]=useState(0);
   const[homeQ,setHomeQ]=useState("");
+  const[autoPay,setAutoPay]=useState(null);
+  // Reload this customer's requests (used right after they reserve an option)
+  const loadMyRequests=async()=>{
+    const{data:reqs}=await supabase.from("service_requests").select("*").eq("user_id",user?.id).order("created_at",{ascending:false});
+    if(!reqs) return;
+    const ids=reqs.map(r=>r.id);
+    const qmap={};
+    if(ids.length>0){const{data:qs}=await supabase.from("quotes").select("*").in("request_id",ids);(qs||[]).forEach(q=>{if(!qmap[q.request_id])qmap[q.request_id]=[];qmap[q.request_id].push(q);});}
+    setMyRequests(reqs.map(r=>({...r,quotes:qmap[r.id]||[]})));
+  };
   const[qaList,setQaList]=useState(QA);
   const[universities,setUniversities]=useState(UNIVERSITIES); // starts with mock
   const t=T[lang];
@@ -6099,7 +6383,7 @@ function MainApp({user,onLogout}){
         {tab==="chat"&&<div style={{padding:"0 17px"}}><ChatScreen user={user} lang={lang}/></div>}
         {tab==="study"&&<StudyRoom user={user} lang={lang}/>}
         {tab==="health"&&<HealthScreen user={user} lang={lang} listings={listings} setConnectListing={setConnectListing} pendingCaseRef={pendingCaseRef} onClearPendingCaseRef={()=>setPendingCaseRef(null)}/>}
-        {tab==="requests"&&<MyRequestsScreen user={user} lang={lang} requests={myRequests} loading={reqLoading} onGoToChat={(roomId)=>{setTab("groups");setTimeout(()=>{window._pendingRoomId=roomId;},200);}} onRefresh={()=>{
+        {tab==="requests"&&<MyRequestsScreen user={user} lang={lang} requests={myRequests} autoPay={autoPay} onAutoPayDone={()=>setAutoPay(null)} loading={reqLoading} onGoToChat={(roomId)=>{setTab("groups");setTimeout(()=>{window._pendingRoomId=roomId;},200);}} onRefresh={()=>{
           (async()=>{
           const{data:reqs}=await supabase.from("service_requests").select("*").eq("user_id",user?.id).order("created_at",{ascending:false});
           if(!reqs) return;
@@ -6113,7 +6397,7 @@ function MainApp({user,onLogout}){
         {/* ── MODALS ── */}
         {modal==="avoid"&&<SheetModal tips={AVOID} title="⚠️ What to Avoid" onClose={()=>setModal(null)}/>}
         {modal==="arrive"&&<SheetModal tips={ARRIVE} title="🎓 Student Guide" onClose={()=>setModal(null)}/>}
-        {detail&&<DetailModal item={detail} onClose={()=>setDetail(null)} saved={saved.has(detail.id)} onSave={toggleSave} lang={lang} onConnect={l=>setConnectListing(l)}/>}
+        {detail&&<DetailModal item={detail} onClose={()=>setDetail(null)} saved={saved.has(detail.id)} onSave={toggleSave} lang={lang} onConnect={l=>setConnectListing(l)} onServiceRequested={(rid)=>{setDetail(null);setAutoPay({requestId:rid});loadMyRequests();setTab("requests");}}/>}
         {connectListing&&<ConnectModal listing={connectListing} user={user} lang={lang} onClose={()=>setConnectListing(null)}/>}
         {editProfileOpen&&<EditProfileModal user={userProfile||user} onClose={()=>setEditProfileOpen(false)} onSave={u=>{setUserProfile(u);setEditProfileOpen(false);}}/>}
       </div>{/* end main-scroll */}
