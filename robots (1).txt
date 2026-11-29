@@ -1,0 +1,7 @@
+# Xairod (xairod.com) — all search engines, including Googlebot, are welcome.
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /api/
+
+Sitemap: https://xairod.com/sitemap.xml
