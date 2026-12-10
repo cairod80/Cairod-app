@@ -2,6 +2,7 @@
 import React, { useState, useEffect, useRef, createContext, useContext } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { createPortal } from "react-dom";
+import { CurrencyProvider, useCurrency, Money, CurrencyDisclosure, CurrencyRow, CurrencySuggestion, formatNgn } from "./currency";
 import PWAInstallButton from './PWAInstallButton';
 
 const supabase = createClient(
@@ -88,7 +89,7 @@ const devLog=isDev?console.log:()=>{};
 const devWarn=isDev?console.warn:()=>{};
 // Only allow http(s) links from user-supplied URLs (blocks javascript:/data: injection)
 const safeHref=(u)=>{try{const x=new URL(String(u||""),window.location.origin);return(x.protocol==="https:"||x.protocol==="http:")?x.href:"#";}catch(e){return "#";}};
-const XAIROD_BUILD="v15.2 · 2 Nov 2026";
+const XAIROD_BUILD="v16.0 · 2 Nov 2026";
 try{console.info("Xairod build",XAIROD_BUILD);}catch(_e){devWarn("non-fatal:",_e&&_e.message);}
 
 // ── ORIGINAL APP CONSTANTS (restored from v13) ──
@@ -793,6 +794,7 @@ function MsgFileRender({meta}){
   );
 }
 function DirectRoomScreen({room,user,onBack,onGoToRequests}){
+  const cc=useCurrency();
   const[attachedFile,setAttachedFile]=useState(null); // {rawFile,name,size,mimeType,isImage,preview}
   const[fileSending,setFileSending]=useState(false);
   const[messages,setMessages]=useState([]);
@@ -935,7 +937,7 @@ function DirectRoomScreen({room,user,onBack,onGoToRequests}){
                 <div style={{background:"rgba(200,134,26,0.07)",border:"1.5px solid rgba(200,134,26,0.25)",borderRadius:14,padding:"14px 16px",maxWidth:"88%",margin:"0 auto"}}>
                   <div style={{fontSize:10,fontWeight:800,color:"#C8861A",textTransform:"uppercase",letterSpacing:0.5,marginBottom:8}}>💼 Quote Received</div>
                   <div style={{fontFamily:"'Fraunces',serif",fontSize:24,fontWeight:900,color:"var(--txt)",marginBottom:4}}>
-                    {parseFloat(m.price||0).toLocaleString()} {m.currency||"NGN"}
+                    <Money ngn={parseFloat(m.price||0)}/>
                   </div>
                   {m.timeline&&<div style={{fontSize:11,color:"var(--sub)",marginBottom:4}}>⏱ {m.timeline}</div>}
                   {m.notes&&<div style={{fontSize:12,color:"var(--txt)",padding:"8px 10px",background:"var(--sand)",borderRadius:8,marginBottom:10,lineHeight:1.5}}>{m.notes}</div>}
@@ -961,16 +963,17 @@ function DirectRoomScreen({room,user,onBack,onGoToRequests}){
                 <div style={{background:"rgba(10,107,62,0.08)",border:"1.5px solid rgba(10,107,62,0.2)",borderRadius:14,padding:"14px 16px",maxWidth:"80%"}}>
                   <div style={{fontSize:10,fontWeight:800,color:"var(--g)",marginBottom:6}}>💳 Payment Request</div>
                   <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--g)",marginBottom:10}}>
-                    {parseFloat(m.amount||0).toLocaleString()} {m.currency||"NGN"}
+                    <Money ngn={parseFloat(m.amount||0)}/>
                   </div>
                   {isCustomer&&(
                     <button onClick={()=>{
+                      if(cc.flags&&cc.flags.server_payments){alert("For your protection, please pay from My Requests — payments there are verified with Paystack.");return;}
                       if(!window.PaystackPop){alert("Payment loading, please wait.");return;}
                       const handler=window.PaystackPop.setup({
                         key:PAYSTACK_PUBLIC_KEY,
                         email:user?.email||"user@xairod.com",
                         amount:Math.round((m.amount||0)*100),
-                        currency:m.currency||PAYSTACK_CURRENCY,
+                        currency:PAYSTACK_CURRENCY,
                         ref:"XR-CHAT-PAY-"+Date.now(),
                         metadata:{room_id:room.id,message_id:msg.id,stage:m.stage||""},
                         callback:async(response)=>{
@@ -982,7 +985,7 @@ function DirectRoomScreen({room,user,onBack,onGoToRequests}){
                             // Send confirmation message
                             await supabase.from("direct_messages").insert({
                               room_id:room.id,sender_id:user.id,sender_role:"customer",
-                              content:`✅ Payment of ${(m.amount||0).toLocaleString()} ${m.currency||"NGN"} confirmed!
+                              content:`✅ Payment of ${(m.amount||0).toLocaleString()} NGN confirmed!
 Paystack ref: ${response.reference}`,
                               type:"system",read_by_customer:true,read_by_business:false,
                             });
@@ -993,7 +996,7 @@ Paystack ref: ${response.reference}`,
                       handler.openIframe();
                     }}
                       style={{width:"100%",padding:"11px",borderRadius:10,border:"none",background:"var(--g)",color:"white",fontFamily:"'Outfit',sans-serif",fontWeight:800,fontSize:13,cursor:"pointer",marginTop:4}}>
-                      💳 Pay {(m.amount||0).toLocaleString()} {m.currency||"NGN"} →
+                      💳 Pay {formatNgn(m.amount||0)} →
                     </button>
                   )}
                   {m.paid&&<div style={{fontSize:10,color:"var(--g)",fontWeight:700,marginTop:4}}>✅ Payment confirmed</div>}
@@ -1246,6 +1249,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
   const[paymentModal,setPaymentModal]=useState(null);
   const[paying,setPaying]=useState(false);
   const[payError,setPayError]=useState("");
+  const cc=useCurrency();
   const paystackReady=usePaystack();
 
   // This customer's bookings (so a paid request shows its payment progress and the release button)
@@ -1373,7 +1377,46 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
     }
   };
 
+  const processServerPayment=async(req,quote)=>{
+    if(!paystackReady){setPayError("Payment system loading — please wait a moment.");return;}
+    setPaying(true);setPayError("");
+    // the SERVER decides the amount, creates the reference and freezes what the customer was shown
+    const{data:pc,error:pcErr}=await supabase.rpc("prepare_checkout",{p_quote:quote.id,p_display_currency:cc.effective});
+    if(pcErr||!pc||!pc.reference){
+      setPaying(false);
+      setPayError(/already paid/i.test((pcErr&&pcErr.message)||"")?"This quote is already paid. Check My Requests.":"We couldn't start the payment. Please try again.");
+      return;
+    }
+    openPaystackPayment({
+      email:user.email||"user@xairod.com",
+      amount:pc.amount_ngn,
+      currency:"NGN",
+      ref:pc.reference,
+      meta:{user_id:user.id,user_name:user.name,request_ref:req.ref,listing:req.listing_name,display_currency:pc.display_currency},
+      onSuccess:async()=>{
+        // a booking exists only after Paystack's own API has confirmed this payment (webhook or this check)
+        let ok=null;
+        for(let t=0;t<6&&!ok;t++){
+          try{const{data}=await supabase.functions.invoke("verify-payment",{body:{reference:pc.reference}});if(data&&data.ok) ok=data;}catch(e){}
+          if(!ok) await new Promise(r=>setTimeout(r,window.__XR_VERIFY_DELAY_MS||1500));
+        }
+        if(!ok){
+          setPaying(false);
+          setPayError("Paystack received your payment and we are confirming it. It will appear in My Requests shortly — please do not pay again.");
+          onRefresh();return;
+        }
+        (async()=>{try{
+          const{data:biz}=await supabase.from("business_accounts").select("email,name").eq("id",quote.business_id).maybeSingle();
+          if(biz) sendEmail(biz.email,"new_booking",{biz_name:biz.name||"Business",customer_name:user?.name||"Customer",service:req.listing_name||"Service",amount:String(quote.price||0),payout:String(quote.payout_amount||0),paystack_ref:pc.reference,request_ref:req.ref||""});
+          sendEmail(user?.email,"booking_confirmed_customer",{name:user?.name||"Customer",service:req.listing_name||"Service",amount:String(quote.price||0),ref:req.ref||""});
+        }catch(e){devWarn("non-fatal:",e&&e.message);}})();
+        setPaying(false);setPaymentModal(null);onRefresh();
+      },
+      onClose:()=>{setPaying(false);setPayError("Payment was cancelled. Tap Pay to try again.");}
+    });
+  };
   const processPayment=async(req,quote)=>{
+    if(cc.flags&&cc.flags.server_payments) return processServerPayment(req,quote);
     if(!paystackReady){setPayError("Payment system loading — please wait a moment.");return;}
     setPaying(true);setPayError("");
     const payRef="XR-PAY-"+req.ref+"-"+Date.now();
@@ -1628,6 +1671,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
 
             {payError&&<div style={{fontSize:11,color:"#C0392B",fontWeight:700,marginBottom:12,padding:"8px 12px",background:"rgba(192,57,43,0.08)",borderRadius:8}}>{payError}</div>}
 
+            <CurrencyDisclosure ngn={paymentModal.quote.price}/>
             <button onClick={()=>processPayment(paymentModal.req,paymentModal.quote)}
               disabled={paying}
               style={{width:"100%",padding:"14px",borderRadius:12,border:"none",background:paying?"var(--sub)":"var(--g)",color:"white",fontFamily:"'Outfit',sans-serif",fontWeight:800,fontSize:15,cursor:paying?"default":"pointer",marginBottom:10}}>
@@ -1711,7 +1755,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
               <div style={{background:"rgba(200,134,26,0.08)",border:"1.5px solid rgba(200,134,26,0.2)",borderRadius:12,padding:"13px 14px"}}>
                 <div style={{fontSize:10,fontWeight:800,color:"#C8861A",marginBottom:8,textTransform:"uppercase",letterSpacing:0.5}}>💬 Quote Received</div>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
-                  <div style={{fontFamily:"'Fraunces',serif",fontSize:20,fontWeight:900,color:"var(--txt)"}}>{(pendingQuote.price||0).toLocaleString()} EGP</div>
+                  <div style={{fontFamily:"'Fraunces',serif",fontSize:20,fontWeight:900,color:"var(--txt)"}}><Money ngn={pendingQuote.price||0}/></div>
                   <div style={{fontSize:11,color:"var(--sub)"}}>{pendingQuote.timeline}</div>
                 </div>
                 {pendingQuote.notes&&<div style={{fontSize:11,color:"var(--sub)",marginBottom:10,lineHeight:1.5,padding:"8px 10px",background:"var(--sand)",borderRadius:8}}>{pendingQuote.notes}</div>}
@@ -3137,7 +3181,7 @@ function ConnectModal({listing, user, lang, onClose}){
               <div>
                 <label style={{fontSize:11,fontWeight:700,color:"var(--sub)",display:"block",marginBottom:6,textTransform:"uppercase",letterSpacing:0.7}}>Budget (optional)</label>
                 <input value={budget} onChange={e=>setBudget(e.target.value)}
-                  placeholder="e.g. 3,000 EGP"
+                  placeholder="e.g. ₦300,000"
                   style={{width:"100%",padding:"9px 12px",borderRadius:10,border:"1.5px solid var(--bdr)",background:"var(--sand)",fontFamily:"'Outfit',sans-serif",fontSize:12,color:"var(--txt)",outline:"none"}}/>
               </div>
             </div>
@@ -3404,6 +3448,10 @@ html,body{height:100%;height:100dvh;font-family:'Outfit',sans-serif;background:#
 .rating-num{font-size:11px;font-weight:700;}
 .rating-count{font-size:10px;color:var(--sub);}
 .sidebar-logo{display:none;}
+/* No rubber-band bounce past the screen edge: the app stays put and the dark page background never shows */
+html,body{overscroll-behavior:none;}
+@media(max-width:767px){body{position:fixed;top:0;left:0;right:0;bottom:0;width:100%;}}
+.main-scroll,.auth-scroll,.modal-sheet,.sheet{overscroll-behavior-y:contain;}
 @media(max-width:767px){.app{position:fixed;top:0;bottom:0;left:0;right:0;height:auto;margin:0 auto;}}
 .hm-top{padding:6px 0 4px;}
 .hm-hello{font-size:13px;color:var(--sub);font-weight:600;}
@@ -3762,7 +3810,7 @@ function Card({item,onOpen,saved,onSave,onImpression}){
 }
 
 // ── OPTIONS (apartments, houses, services) WITH PHOTOS, LOCATION AND PRICE ──────────
-const fmtPrice=(n,cur)=>(Number(n)||0).toLocaleString()+" "+(cur||"NGN");
+const fmtPrice=(n)=>formatNgn(n);
 
 function OptionCard({svc,cat,onOpen}){
   const imgs=Array.isArray(svc.images)?svc.images.filter(u=>typeof u==="string"):[];
@@ -3779,7 +3827,7 @@ function OptionCard({svc,cat,onOpen}){
         {svc.location&&<div className="xc-sub">📍 {svc.location}</div>}
         {svc.description&&<div className="xc-desc">{shortText(svc.description,90)}</div>}
         <div className="xc-foot">
-          <span className="xc-rate"><b style={{fontSize:14,color:"var(--g)"}}>{fmtPrice(svc.price,svc.currency)}</b></span>
+          <span className="xc-rate"><Money ngn={svc.price} style={{fontSize:14,fontWeight:800,color:"var(--g)"}}/></span>
           <span className="xc-more">View ›</span>
         </div>
       </div>
@@ -3790,6 +3838,7 @@ function OptionCard({svc,cat,onOpen}){
 // Full view of one option: gallery, location, price, and the Reserve & pay button.
 // The price shown here is only for display — the server uses the price stored in the database.
 function PriceBreakdown({pb}){
+  const cc=useCurrency();
   const row=(label,val,bold)=>(
     <div style={{display:"flex",justifyContent:"space-between",fontSize:12,padding:"3px 0",fontWeight:bold?800:500,color:bold?"var(--txt)":"var(--sub)"}}>
       <span>{label}</span><span>{fmtPrice(val,pb.currency)}</span>
@@ -3803,7 +3852,7 @@ function PriceBreakdown({pb}){
         {Number(pb.agency)>0&&row("Agency / service fee",pb.agency)}
       </>:row("Price",pb.base)}
       {Number(pb.customer_fee)>0&&row("Xairod service fee ("+Number(pb.customer_fee_pct)+"%)",pb.customer_fee)}
-      <div style={{borderTop:"1px solid var(--bdr)",marginTop:5,paddingTop:5}}>{row("Total to pay now",pb.total,true)}</div>
+      <div style={{borderTop:"1px solid var(--bdr)",marginTop:5,paddingTop:5}}>{row("Total to pay now",pb.total,true)}{cc.approx(pb.total)&&<div style={{textAlign:"right",fontSize:11,color:"var(--sub)"}}>{cc.approx(pb.total)}</div>}</div>
     </div>
   );
 }
@@ -3861,7 +3910,7 @@ function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
           </div>
         )}
         <div className="modal-title" style={{marginBottom:2}}>{svc.name}</div>
-        <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--g)",margin:"2px 0 8px"}}>{fmtPrice(total,cur)}</div>
+        <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--g)",margin:"2px 0 8px"}}><Money ngn={total}/></div>
         {pb&&<PriceBreakdown pb={pb}/>}
         {svc.location&&(
           <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:13,color:"var(--txt)",marginBottom:10}}>
@@ -3873,6 +3922,7 @@ function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
         <div style={{fontSize:11,color:"var(--sub)",lineHeight:1.6,background:"var(--sand)",borderRadius:10,padding:"9px 11px",marginBottom:12}}>
           🔒 Your payment is held safely by Xairod and only released to the business after you confirm the service is delivered.
         </div>
+        <CurrencyDisclosure ngn={total}/>
         {err&&<div role="alert" style={{fontSize:12,color:"#C0392B",background:"rgba(192,57,43,0.08)",borderRadius:10,padding:"9px 11px",marginBottom:10}}>{err}</div>}
         <button type="button" onClick={reserve} disabled={busy}
           style={{width:"100%",background:"var(--g)",color:"white",border:"none",borderRadius:12,padding:"14px",fontFamily:"'Outfit',sans-serif",fontSize:14,fontWeight:800,cursor:busy?"default":"pointer",marginBottom:8,opacity:busy?0.7:1}}>
@@ -5909,6 +5959,7 @@ function MainApp({user,onLogout}){
         {/* ── HOME ── */}
         {tab==="home"&&(
           <div className="page-pad">
+            <CurrencySuggestion/>
             {/* Greeting + search */}
             <div className="hm-top">
               <div className="hm-hello">{user&&user.name?("Hi "+String(user.name).split(" ")[0]+" 👋"):"Welcome 👋"}</div>
@@ -6188,6 +6239,7 @@ function MainApp({user,onLogout}){
               <button onClick={onLogout} style={{width:"100%",marginTop:14,background:"rgba(192,57,43,0.1)",border:"1px solid rgba(192,57,43,0.2)",color:"var(--warn)",borderRadius:11,padding:"11px",fontFamily:"'Outfit',sans-serif",fontSize:13,fontWeight:600,cursor:"pointer"}}>Sign Out</button>
 
               <div style={{textAlign:"center",fontSize:10,color:"var(--sub)",opacity:0.6,margin:"6px 0 2px"}}>Xairod {XAIROD_BUILD}</div>
+              <CurrencyRow/>
               {/* Account management */}
               <div style={{marginTop:8,marginBottom:18}}>
                 <button onClick={()=>{
@@ -6614,7 +6666,7 @@ export default function App(){
         {screen==="preferences"&&user&&<OnboardingPreferences user={user} onDone={()=>setScreen("app")}/>}
         {screen==="app"&&user&&(
           <NotifProvider userId={user.id}>
-            <MainApp user={user} onLogout={logout}/>
+            <CurrencyProvider supabase={supabase} user={user}><MainApp user={user} onLogout={logout}/></CurrencyProvider>
           </NotifProvider>
         )}
         {screen==="app"&&user&&<CookieBanner/>}
