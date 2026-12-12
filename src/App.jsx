@@ -1,9 +1,234 @@
 /* eslint-disable */
-import React, { useState, useEffect, useRef, createContext, useContext } from "react";
+import React, { useState, useEffect, useRef, createContext, useContext, useMemo, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { createPortal } from "react-dom";
-import { CurrencyProvider, useCurrency, Money, CurrencyDisclosure, CurrencyRow, CurrencySuggestion, formatNgn } from "./currency";
 import PWAInstallButton from './PWAInstallButton';
+
+// ════ CURRENCY SERVICE (generated from currency/src/currency.js — do not edit here) ════
+// XAIROD — central currency service (display only). NGN is the only stored and charged currency.
+// All conversion, formatting, detection and preference logic lives HERE; components just call useCurrency()/<Money/>.
+
+const LS_PREF="xairod_currency";
+const LS_DISMISSED="xairod_currency_dismissed";
+
+// ── detection data (extend freely; unknown countries simply fall back to NGN) ──
+const COUNTRY_CURRENCY={NG:"NGN",EG:"EGP",GB:"GBP",US:"USD",GH:"GHS",KE:"KES",ZA:"ZAR",AE:"AED",CA:"CAD",
+  DE:"EUR",FR:"EUR",IE:"EUR",IT:"EUR",ES:"EUR",NL:"EUR",BE:"EUR",AT:"EUR",PT:"EUR",FI:"EUR",GR:"EUR"};
+const TZ_COUNTRY={"Africa/Lagos":"NG","Africa/Cairo":"EG","Europe/London":"GB","Africa/Accra":"GH","Africa/Nairobi":"KE",
+  "Africa/Johannesburg":"ZA","Asia/Dubai":"AE","America/New_York":"US","America/Chicago":"US","America/Denver":"US","America/Los_Angeles":"US",
+  "America/Toronto":"CA","America/Vancouver":"CA","Europe/Dublin":"IE","Europe/Paris":"FR","Europe/Berlin":"DE","Europe/Madrid":"ES",
+  "Europe/Rome":"IT","Europe/Amsterdam":"NL"};
+
+function regionFromLocale(loc){const m=/[-_]([A-Za-z]{2})\b/.exec(String(loc||""));return m?m[1].toUpperCase():null;}
+
+// Suggest a currency from several signals. Location signals (time zone, IP) outweigh the browser language, which says little
+// about where someone lives. It is only "confident" (safe to apply without asking) when TWO signals agree;
+// a single signal — especially IP/geo — only produces a question.
+const WEIGHT={timezone:1,geo:1,profile:0.9,locale:0.6};
+function detectSuggestion({profileCountry,locale,timeZone,geoCountry,available}){
+  const avail=new Set(available&&available.length?available:["NGN"]);
+  const signals=[["locale",regionFromLocale(locale)],["timezone",TZ_COUNTRY[timeZone]||null],
+    ["geo",geoCountry?String(geoCountry).toUpperCase():null],["profile",profileCountry?String(profileCountry).toUpperCase():null]];
+  const votes={};
+  for(const [name,cc] of signals){const code=cc&&COUNTRY_CURRENCY[cc];if(!code||!avail.has(code)) continue;
+    const v=votes[code]||(votes[code]={score:0,count:0,reasons:[]});v.score+=WEIGHT[name];v.count+=1;v.reasons.push(name);}
+  const ranked=Object.entries(votes).sort((a,b)=>b[1].score-a[1].score);
+  if(!ranked.length) return {code:"NGN",confident:false,reasons:[]};
+  const [code,top]=ranked[0];
+  return {code,confident:top.count>=2,reasons:top.reasons};
+}
+
+// ── maths and formatting ──
+function convertNgn(amount,cur){
+  if(!cur||!(cur.per_ngn>0)) return null;
+  const d=cur.decimals==null?2:cur.decimals,f=Math.pow(10,d);
+  const v=Number(amount)*Number(cur.per_ngn)*(1+(Number(cur.margin_pct)||0)/100);
+  return Math.round(v*f+1e-9)/f;
+}
+function formatMoney(amount,code,opts={}){
+  const n=Number(amount)||0,d=opts.decimals;
+  try{return new Intl.NumberFormat(opts.locale||undefined,{style:"currency",currency:code,
+      minimumFractionDigits:d==null?undefined:d,maximumFractionDigits:d==null?undefined:d}).format(n);}
+  catch(e){return code+" "+n.toLocaleString();}
+}
+function formatNgn(amount){
+  const n=Number(amount)||0,whole=Math.abs(n-Math.round(n))<0.005;
+  return new Intl.NumberFormat("en-NG",{style:"currency",currency:"NGN",minimumFractionDigits:whole?0:2,maximumFractionDigits:2}).format(n);
+}
+
+// ── context ──
+const FALLBACK={ready:true,enabled:false,effective:"NGN",currencies:[],flags:{},setCurrency:async()=>{},suggestion:null,autoApplied:false,
+  acceptSuggestion(){},dismissSuggestion(){},fmtNgn:formatNgn,approx:()=>"",convert:()=>null,checkoutApprox:false,rateInfo:()=>null};
+const Ctx=createContext(FALLBACK);
+const useCurrency=()=>useContext(Ctx)||FALLBACK;
+
+const readLocal=(k)=>{try{return localStorage.getItem(k);}catch(e){return null;}};
+const writeLocal=(k,v)=>{try{if(v==null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){}};
+
+function CurrencyProvider({supabase,user,children,geoUrl="/api/geo"}){
+  const uid=user&&user.id;
+  const[ctx,setCtx]=useState(null);
+  const[pref,setPref]=useState(null);
+  const[prefLoaded,setPrefLoaded]=useState(false);
+  const[suggestion,setSuggestion]=useState(null);
+  const[autoApplied,setAutoApplied]=useState(false);
+  const decided=useRef(false);
+
+  // 1. rates + flags (one call; refreshed every 30 min). Any failure leaves the whole app in plain NGN.
+  useEffect(()=>{
+    let off=false;
+    const load=async()=>{try{const{data,error}=await supabase.rpc("get_currency_context");if(!off&&!error&&data&&Array.isArray(data.currencies)) setCtx(data);}catch(e){}};
+    load();const t=setInterval(load,30*60*1000);
+    return()=>{off=true;clearInterval(t);};
+  },[supabase,uid]);
+
+  // 2. the saved preference: signed-in → their saved row (else this browser's choice); guest → this browser
+  useEffect(()=>{
+    let off=false;setPrefLoaded(false);decided.current=false;
+    (async()=>{
+      let code=null;
+      if(uid){try{const{data}=await supabase.from("user_currency_preferences").select("currency_code").eq("user_id",uid).maybeSingle();if(data&&data.currency_code) code=data.currency_code;}catch(e){}}
+      if(!code) code=readLocal(LS_PREF);
+      if(!off){setPref(code||null);setPrefLoaded(true);}
+    })();
+    return()=>{off=true;};
+  },[supabase,uid]);
+
+  const flags=(ctx&&ctx.flags)||{};
+  const enabled=!!flags.currency_display;
+  const currencies=useMemo(()=>(ctx&&ctx.currencies)||[],[ctx]);
+  const usable=useMemo(()=>new Set(currencies.map(c=>c.code)),[currencies]);
+  const effective=enabled&&pref&&usable.has(pref)?pref:"NGN";
+  const cur=effective==="NGN"?null:currencies.find(c=>c.code===effective)||null;
+
+  const setCurrency=useCallback(async(code,source="user")=>{
+    setPref(code);writeLocal(LS_PREF,code);
+    if(source==="user"){setSuggestion(null);setAutoApplied(false);}
+    if(uid){try{await supabase.rpc("set_my_currency",{p_code:code,p_source:source});}catch(e){}}
+  },[supabase,uid]);
+
+  // 3. suggestion (never overrides a saved choice; IP alone never decides)
+  useEffect(()=>{
+    if(!enabled||!prefLoaded||pref||decided.current||usable.size<2) return;
+    if(readLocal(LS_DISMISSED)==="1") return;
+    decided.current=true;
+    let off=false;
+    (async()=>{
+      let profileCountry=null,geoCountry=null;
+      if(uid){try{const{data}=await supabase.from("profiles").select("country_of_origin").eq("id",uid).maybeSingle();profileCountry=data&&data.country_of_origin;}catch(e){}}
+      try{const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),1500);const r=await fetch(geoUrl,{signal:ctl.signal});clearTimeout(to);if(r.ok){const j=await r.json();geoCountry=j&&j.country;}}catch(e){}
+      if(off) return;
+      const nav=typeof navigator!=="undefined"?navigator:{};
+      let tz=null;try{tz=Intl.DateTimeFormat().resolvedOptions().timeZone;}catch(e){}
+      const s=detectSuggestion({profileCountry,locale:nav.language,timeZone:tz,geoCountry,available:[...usable]});
+      if(s.code==="NGN") return;
+      if(s.confident){setPref(s.code);writeLocal(LS_PREF,s.code);setAutoApplied(true);
+        if(uid){try{await supabase.rpc("set_my_currency",{p_code:s.code,p_source:"suggested"});}catch(e){}}}
+      else setSuggestion({code:s.code,reasons:s.reasons});
+    })();
+    return()=>{off=true;};
+  },[enabled,prefLoaded,pref,usable,uid,supabase,geoUrl]);
+
+  const value=useMemo(()=>({
+    ready:!!ctx,enabled,effective,currencies,flags,setCurrency,suggestion,autoApplied,
+    checkoutApprox:enabled&&!!flags.currency_checkout_disclosure&&effective!=="NGN",
+    acceptSuggestion:()=>{if(suggestion) setCurrency(suggestion.code,"user");},
+    dismissSuggestion:()=>{writeLocal(LS_DISMISSED,"1");setSuggestion(null);setAutoApplied(false);},
+    fmtNgn:formatNgn,
+    convert:(ngn)=>{if(!cur) return null;const v=convertNgn(ngn,cur);return v==null?null:{code:cur.code,amount:v,text:formatMoney(v,cur.code,{locale:cur.locale,decimals:cur.decimals})};},
+    approx:(ngn)=>{if(!cur) return "";const v=convertNgn(ngn,cur);return v==null?"":"≈ "+formatMoney(v,cur.code,{locale:cur.locale,decimals:cur.decimals});},
+    rateInfo:()=>cur?{code:cur.code,updated_at:cur.updated_at,is_override:cur.is_override}:null,
+  }),[ctx,enabled,effective,currencies,flags,setCurrency,suggestion,autoApplied,cur]);
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
+
+// ── UI ──
+// NGN is always the real price; the other currency is only an approximate guide.
+function Money({ngn,style,approxStyle,block}){
+  const c=useCurrency();
+  const a=c.approx(ngn);
+  return(
+    <span style={style}>{formatNgn(ngn)}
+      {a&&<span title="Approximate. You are always charged in Nigerian naira (NGN)."
+        style={{marginLeft:block?0:6,display:block?"block":"inline",fontSize:"0.72em",fontWeight:600,opacity:0.75,...approxStyle}}>{a}</span>}
+    </span>
+  );
+}
+
+// Shown at checkout: the real NGN charge, the equivalent in the customer's currency, and the honest disclosure.
+function CurrencyDisclosure({ngn}){
+  const c=useCurrency();
+  if(!c.checkoutApprox) return null;
+  const a=c.approx(ngn),info=c.rateInfo();
+  return(
+    <div role="note" data-testid="currency-disclosure" style={{fontSize:11,lineHeight:1.6,background:"rgba(200,134,26,0.08)",border:"1px solid rgba(200,134,26,0.25)",borderRadius:10,padding:"9px 11px",marginBottom:12,color:"var(--txt)"}}>
+      You will be charged <b>{formatNgn(ngn)}</b> in Nigerian naira (NGN){a?<> — {a} at today's rate</>:null}.
+      Xairod collects payments in NGN only. Your bank or card may apply its own exchange rate and fees.
+      {info&&info.updated_at&&<span style={{opacity:0.7}}> Rate updated {new Date(info.updated_at).toLocaleDateString()}.</span>}
+    </div>
+  );
+}
+
+function CurrencyPicker({onClose}){
+  const c=useCurrency();
+  const sheet=(
+    <div className="modal-bg" style={{zIndex:130}} onClick={onClose}>
+      <div className="modal-sheet" onClick={e=>e.stopPropagation()} role="dialog" aria-label="Display currency">
+        <div className="modal-handle"/>
+        <div className="modal-title">Display currency</div>
+        <p style={{fontSize:12,color:"var(--sub)",lineHeight:1.6,margin:"4px 0 12px"}}>
+          Prices are shown in your currency as an <b>approximate guide</b>. You are always charged in Nigerian naira (NGN).
+        </p>
+        {c.currencies.map(x=>(
+          <button key={x.code} type="button" onClick={()=>{c.setCurrency(x.code,"user");onClose();}}
+            style={{display:"flex",justifyContent:"space-between",alignItems:"center",width:"100%",padding:"12px 14px",marginBottom:8,borderRadius:12,cursor:"pointer",fontFamily:"inherit",fontSize:14,
+              border:c.effective===x.code?"2px solid var(--g)":"1.5px solid var(--bdr)",background:"var(--card)",color:"var(--txt)"}}>
+            <span><b>{x.code}</b> · {x.name}</span><span style={{color:"var(--sub)"}}>{x.symbol}{c.effective===x.code?" ✓":""}</span>
+          </button>
+        ))}
+        <button type="button" onClick={onClose} style={{width:"100%",padding:"11px",borderRadius:12,border:"none",background:"transparent",color:"var(--sub)",fontFamily:"inherit",fontWeight:700,cursor:"pointer"}}>Close</button>
+      </div>
+    </div>
+  );
+  return createPortal(sheet,document.querySelector(".app")||document.body);
+}
+
+// A profile-screen row that opens the picker (renders nothing while the feature is off).
+function CurrencyRow(){
+  const c=useCurrency();const[open,setOpen]=useState(false);
+  if(!c.enabled) return null;
+  return(<>
+    <button type="button" onClick={()=>setOpen(true)} data-testid="currency-row"
+      style={{display:"flex",justifyContent:"space-between",alignItems:"center",width:"100%",padding:"13px 14px",marginBottom:10,borderRadius:12,border:"1.5px solid var(--bdr)",background:"var(--card)",color:"var(--txt)",fontFamily:"inherit",fontSize:14,fontWeight:600,cursor:"pointer"}}>
+      <span>💱 Display currency</span><span style={{color:"var(--sub)"}}>{c.effective} ›</span>
+    </button>
+    {open&&<CurrencyPicker onClose={()=>setOpen(false)}/>}
+  </>);
+}
+
+// Home banner: either a question ("Show prices in EGP?") or a quiet notice after an automatic, well-supported choice.
+function CurrencySuggestion(){
+  const c=useCurrency();const[open,setOpen]=useState(false);
+  const name=(code)=>(c.currencies.find(x=>x.code===code)||{}).name||code;
+  if(!c.enabled) return null;
+  if(c.suggestion) return(
+    <div role="status" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"var(--card)",border:"1.5px solid var(--bdr)",borderRadius:12,padding:"10px 12px",margin:"6px 0 10px",fontSize:12}}>
+      <span style={{flex:1,minWidth:150}}>Show prices in <b>{name(c.suggestion.code)} ({c.suggestion.code})</b>? You still pay in NGN.</span>
+      <button type="button" onClick={c.acceptSuggestion} style={{border:"none",borderRadius:8,padding:"7px 12px",background:"var(--g)",color:"#fff",fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>Yes</button>
+      <button type="button" onClick={c.dismissSuggestion} style={{border:"1px solid var(--bdr)",borderRadius:8,padding:"7px 12px",background:"transparent",color:"var(--sub)",fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>No thanks</button>
+    </div>);
+  if(c.autoApplied&&c.effective!=="NGN") return(<>
+    <div role="status" style={{display:"flex",alignItems:"center",gap:8,fontSize:11,color:"var(--sub)",margin:"6px 0 8px"}}>
+      <span>Prices also shown in <b>{c.effective}</b> (approx.). You pay in NGN.</span>
+      <button type="button" onClick={()=>setOpen(true)} style={{border:"none",background:"transparent",color:"var(--g)",fontWeight:800,cursor:"pointer",fontFamily:"inherit",fontSize:11}}>Change</button>
+      <button type="button" aria-label="Dismiss" onClick={c.dismissSuggestion} style={{border:"none",background:"transparent",color:"var(--sub)",cursor:"pointer",fontSize:14}}>×</button>
+    </div>
+    {open&&<CurrencyPicker onClose={()=>setOpen(false)}/>}
+  </>);
+  return null;
+}
+
+// ════ END CURRENCY SERVICE ════
 
 const supabase = createClient(
   process.env.REACT_APP_SUPABASE_URL,
