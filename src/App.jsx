@@ -45,6 +45,19 @@ function convertNgn(amount,cur){
   const v=Number(amount)*Number(cur.per_ngn)*(1+(Number(cur.margin_pct)||0)/100);
   return Math.round(v*f+1e-9)/f;
 }
+// Convert between ANY two currencies using the stored rates (per_ngn = units of the currency per 1 NGN; NGN = 1).
+// Mirrors the server's convert_amount: the margin of the non-NGN side applies, so the customer never sees a better rate than they pay.
+function convertAmount(amount,from,to,currencies){
+  if(amount==null||!from||!to) return null;
+  if(from===to) return Number(amount);
+  const get=(code)=>code==="NGN"?{per_ngn:1,margin_pct:0,decimals:2}:(currencies||[]).find(c=>c.code===code);
+  const f=get(from),t=get(to);
+  if(!f||!t||!(f.per_ngn>0)||!(t.per_ngn>0)) return null;
+  const rate=t.per_ngn/f.per_ngn;
+  const margin=Number(to==="NGN"?f.margin_pct:t.margin_pct)||0;
+  const d=t.decimals==null?2:t.decimals,k=Math.pow(10,d);
+  return Math.round(Number(amount)*rate*(1+margin/100)*k+1e-9)/k;
+}
 function formatMoney(amount,code,opts={}){
   const n=Number(amount)||0,d=opts.decimals;
   try{return new Intl.NumberFormat(opts.locale||undefined,{style:"currency",currency:code,
@@ -57,7 +70,7 @@ function formatNgn(amount){
 }
 
 // ── context ──
-const FALLBACK={ready:true,enabled:false,effective:"NGN",currencies:[],flags:{},setCurrency:async()=>{},suggestion:null,autoApplied:false,
+const FALLBACK={ready:true,enabled:false,effective:"NGN",currencies:[],flags:{},fmt:(a,c)=>formatMoney(a,c),convertFrom:(a,f,t)=>f===t?Number(a):null,chargeNgn:(a,f)=>(!f||f==="NGN")?Number(a):null,setCurrency:async()=>{},suggestion:null,autoApplied:false,
   acceptSuggestion(){},dismissSuggestion(){},fmtNgn:formatNgn,approx:()=>"",convert:()=>null,checkoutApprox:false,rateInfo:()=>null};
 const Ctx=createContext(FALLBACK);
 const useCurrency=()=>useContext(Ctx)||FALLBACK;
@@ -135,6 +148,9 @@ function CurrencyProvider({supabase,user,children,geoUrl="/api/geo"}){
     acceptSuggestion:()=>{if(suggestion) setCurrency(suggestion.code,"user");},
     dismissSuggestion:()=>{writeLocal(LS_DISMISSED,"1");setSuggestion(null);setAutoApplied(false);},
     fmtNgn:formatNgn,
+    fmt:(amount,code)=>{const c=currencies.find(x=>x.code===code);return formatMoney(amount,code,{locale:c&&c.locale,decimals:c?c.decimals:2});},
+    convertFrom:(amount,from,to)=>convertAmount(amount,from,to,currencies),
+    chargeNgn:(amount,from)=>{if(!from||from==="NGN") return Number(amount);const v=convertAmount(amount,from,"NGN",currencies);return v==null?null:Math.round(v);},
     convert:(ngn)=>{if(!cur) return null;const v=convertNgn(ngn,cur);return v==null?null:{code:cur.code,amount:v,text:formatMoney(v,cur.code,{locale:cur.locale,decimals:cur.decimals})};},
     approx:(ngn)=>{if(!cur) return "";const v=convertNgn(ngn,cur);return v==null?"":"≈ "+formatMoney(v,cur.code,{locale:cur.locale,decimals:cur.decimals});},
     rateInfo:()=>cur?{code:cur.code,updated_at:cur.updated_at,is_override:cur.is_override}:null,
@@ -152,6 +168,37 @@ function Money({ngn,style,approxStyle,block}){
       {a&&<span title="Approximate. You are always charged in Nigerian naira (NGN)."
         style={{marginLeft:block?0:6,display:block?"block":"inline",fontSize:"0.72em",fontWeight:600,opacity:0.75,...approxStyle}}>{a}</span>}
     </span>
+  );
+}
+
+// A price as the BUSINESS wrote it (e.g. 1,000 USD), with what the customer will actually pay in naira and,
+// if different, their own currency. Works even when the display-currency feature is off, because the naira charge must always be clear.
+function Price({amount,currency,style}){
+  const c=useCurrency();
+  const cur=currency||"NGN";
+  if(cur==="NGN") return <Money ngn={amount} style={style}/>;
+  const ngn=c.chargeNgn(amount,cur);
+  const own=c.enabled&&c.effective!=="NGN"&&c.effective!==cur&&ngn!=null?c.approx(ngn):"";
+  const sub={display:"block",fontSize:"0.72em",fontWeight:600,opacity:0.8};
+  return(
+    <span style={style}>{c.fmt(amount,cur)}
+      {ngn!=null?<span style={sub} title="You are charged in Nigerian naira at the current exchange rate.">≈ {formatNgn(ngn)} to pay</span>
+                :<span style={sub}>Naira price updating…</span>}
+      {own&&<span style={sub}>{own}</span>}
+    </span>
+  );
+}
+const PROVIDER_LABEL={wise:"Wise","openexchangerates":"Open Exchange Rates","exchangerate-api":"ExchangeRate-API","admin override":"Xairod (manual rate)"};
+// The honest explanation when a business priced in another currency.
+function FxDisclosure({pb}){
+  if(!pb||!pb.currency||pb.currency==="NGN"||!pb.fx||pb.charge_ngn==null) return null;
+  const eff=pb.charge_ngn/pb.total,src=PROVIDER_LABEL[pb.fx.provider]||pb.fx.provider||"market rate";
+  return(
+    <div role="note" data-testid="fx-disclosure" style={{fontSize:11,lineHeight:1.6,background:"rgba(10,107,62,0.07)",border:"1px solid rgba(10,107,62,0.2)",borderRadius:10,padding:"9px 11px",margin:"8px 0 12px",color:"var(--txt)"}}>
+      This is priced in <b>{pb.currency}</b>. You pay in Nigerian naira: <b>{formatNgn(pb.charge_ngn)}</b>, at today's rate of
+      {" "}1 {pb.currency} = {formatNgn(Math.round(eff*100)/100)} ({src}{pb.fx.fetched_at?", updated "+new Date(pb.fx.fetched_at).toLocaleDateString():""}).
+      The rate is locked for {pb.lock_minutes||15} minutes after you reserve. Your bank or card may add its own fees.
+    </div>
   );
 }
 
@@ -314,7 +361,7 @@ const devLog=isDev?console.log:()=>{};
 const devWarn=isDev?console.warn:()=>{};
 // Only allow http(s) links from user-supplied URLs (blocks javascript:/data: injection)
 const safeHref=(u)=>{try{const x=new URL(String(u||""),window.location.origin);return(x.protocol==="https:"||x.protocol==="http:")?x.href:"#";}catch(e){return "#";}};
-const XAIROD_BUILD="v16.0 · 2 Nov 2026";
+const XAIROD_BUILD="v16.1 · 2 Nov 2026";
 try{console.info("Xairod build",XAIROD_BUILD);}catch(_e){devWarn("non-fatal:",_e&&_e.message);}
 
 // ── ORIGINAL APP CONSTANTS (restored from v13) ──
@@ -1607,6 +1654,13 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
     setPaying(true);setPayError("");
     // the SERVER decides the amount, creates the reference and freezes what the customer was shown
     const{data:pc,error:pcErr}=await supabase.rpc("prepare_checkout",{p_quote:quote.id,p_display_currency:cc.effective});
+    if(pcErr&&/expired/i.test(pcErr.message||"")&&req.service_id){
+      // the locked exchange rate ran out: refresh the quote at today's rate and let the customer review the new amount
+      const{error:rsErr}=await supabase.rpc("request_service",{p_service:req.service_id});
+      setPaying(false);
+      setPayError(rsErr?"This price has expired. Please reserve again from the listing.":"The price was refreshed at today's exchange rate. Please check the new amount, then tap Pay again.");
+      onRefresh();return;
+    }
     if(pcErr||!pc||!pc.reference){
       setPaying(false);
       setPayError(/already paid/i.test((pcErr&&pcErr.message)||"")?"This quote is already paid. Check My Requests.":"We couldn't start the payment. Please try again.");
@@ -1896,6 +1950,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
 
             {payError&&<div style={{fontSize:11,color:"#C0392B",fontWeight:700,marginBottom:12,padding:"8px 12px",background:"rgba(192,57,43,0.08)",borderRadius:8}}>{payError}</div>}
 
+            {paymentModal.quote.source_currency&&paymentModal.quote.source_currency!=="NGN"&&<div style={{fontSize:12,color:"var(--sub)",marginBottom:8}}>Priced at <b>{fmtPrice(paymentModal.quote.source_amount,paymentModal.quote.source_currency)}</b> — converted to naira at the rate when you reserved.</div>}
             <CurrencyDisclosure ngn={paymentModal.quote.price}/>
             <button onClick={()=>processPayment(paymentModal.req,paymentModal.quote)}
               disabled={paying}
@@ -1980,7 +2035,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
               <div style={{background:"rgba(200,134,26,0.08)",border:"1.5px solid rgba(200,134,26,0.2)",borderRadius:12,padding:"13px 14px"}}>
                 <div style={{fontSize:10,fontWeight:800,color:"#C8861A",marginBottom:8,textTransform:"uppercase",letterSpacing:0.5}}>💬 Quote Received</div>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
-                  <div style={{fontFamily:"'Fraunces',serif",fontSize:20,fontWeight:900,color:"var(--txt)"}}><Money ngn={pendingQuote.price||0}/></div>
+                  <div style={{fontFamily:"'Fraunces',serif",fontSize:20,fontWeight:900,color:"var(--txt)"}}><span><Money ngn={pendingQuote.price||0}/>{pendingQuote.source_currency&&pendingQuote.source_currency!=="NGN"&&<span style={{display:"block",fontSize:"0.72em",fontWeight:600,opacity:0.8}}>Priced at {fmtPrice(pendingQuote.source_amount,pendingQuote.source_currency)}, converted to naira when reserved</span>}</span></div>
                   <div style={{fontSize:11,color:"var(--sub)"}}>{pendingQuote.timeline}</div>
                 </div>
                 {pendingQuote.notes&&<div style={{fontSize:11,color:"var(--sub)",marginBottom:10,lineHeight:1.5,padding:"8px 10px",background:"var(--sand)",borderRadius:8}}>{pendingQuote.notes}</div>}
@@ -2014,6 +2069,7 @@ function MyRequestsScreen({user,lang,requests,onRefresh,loading:reqLoading,onGoT
                         <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--txt)"}}>{(matchedQuote.price||0).toLocaleString()} {PAYSTACK_CURRENCY}</div>
                         <div style={{fontSize:10,color:"var(--sub)"}}>Held in escrow</div>
                       </div>
+                      {matchedQuote.source_currency&&matchedQuote.source_currency!=="NGN"&&<div style={{fontSize:11,color:"var(--sub)",marginBottom:6}}>Priced at <b>{fmtPrice(matchedQuote.source_amount,matchedQuote.source_currency)}</b>, converted to naira at the rate when you reserved</div>}
                       <div style={{fontSize:10,color:"var(--sub)",marginBottom:12,lineHeight:1.5}}>Your payment is protected — released to the business only after you confirm service delivery.</div>
                       <button onClick={()=>setPaymentModal({req,quote:matchedQuote})}
                         style={{width:"100%",padding:"12px",borderRadius:10,border:"none",background:"var(--g)",color:"white",fontFamily:"'Outfit',sans-serif",fontWeight:800,fontSize:14,cursor:"pointer"}}>
@@ -4035,7 +4091,7 @@ function Card({item,onOpen,saved,onSave,onImpression}){
 }
 
 // ── OPTIONS (apartments, houses, services) WITH PHOTOS, LOCATION AND PRICE ──────────
-const fmtPrice=(n)=>formatNgn(n);
+const fmtPrice=(n,cur)=>(!cur||cur==="NGN")?formatNgn(n):formatMoney(n,cur,{decimals:2});
 
 function OptionCard({svc,cat,onOpen}){
   const imgs=Array.isArray(svc.images)?svc.images.filter(u=>typeof u==="string"):[];
@@ -4052,7 +4108,7 @@ function OptionCard({svc,cat,onOpen}){
         {svc.location&&<div className="xc-sub">📍 {svc.location}</div>}
         {svc.description&&<div className="xc-desc">{shortText(svc.description,90)}</div>}
         <div className="xc-foot">
-          <span className="xc-rate"><Money ngn={svc.price} style={{fontSize:14,fontWeight:800,color:"var(--g)"}}/></span>
+          <span className="xc-rate"><Price amount={svc.price} currency={svc.currency} style={{fontSize:14,fontWeight:800,color:"var(--g)"}}/></span>
           <span className="xc-more">View ›</span>
         </div>
       </div>
@@ -4064,12 +4120,15 @@ function OptionCard({svc,cat,onOpen}){
 // The price shown here is only for display — the server uses the price stored in the database.
 function PriceBreakdown({pb}){
   const cc=useCurrency();
+  const cur=pb.currency||"NGN",foreign=cur!=="NGN";
   const row=(label,val,bold)=>(
     <div style={{display:"flex",justifyContent:"space-between",fontSize:12,padding:"3px 0",fontWeight:bold?800:500,color:bold?"var(--txt)":"var(--sub)"}}>
-      <span>{label}</span><span>{fmtPrice(val,pb.currency)}</span>
+      <span>{label}</span><span>{fmtPrice(val,cur)}</span>
     </div>);
   const hasParts=(Number(pb.insurance)>0)||(Number(pb.agency)>0);
-  return(
+  const charge=pb.charge_ngn!=null?pb.charge_ngn:pb.total;
+  const own=pb.display?("≈ "+cc.fmt(pb.display.amount,pb.display.currency)):cc.approx(charge);
+  return(<>
     <div style={{background:"var(--sand)",borderRadius:12,padding:"10px 12px",margin:"0 0 12px"}} aria-label="Price breakdown">
       {hasParts?<>
         {Number(pb.rent)>0&&row("House / main price",pb.rent)}
@@ -4077,22 +4136,31 @@ function PriceBreakdown({pb}){
         {Number(pb.agency)>0&&row("Agency / service fee",pb.agency)}
       </>:row("Price",pb.base)}
       {Number(pb.customer_fee)>0&&row("Xairod service fee ("+Number(pb.customer_fee_pct)+"%)",pb.customer_fee)}
-      <div style={{borderTop:"1px solid var(--bdr)",marginTop:5,paddingTop:5}}>{row("Total to pay now",pb.total,true)}{cc.approx(pb.total)&&<div style={{textAlign:"right",fontSize:11,color:"var(--sub)"}}>{cc.approx(pb.total)}</div>}</div>
+      <div style={{borderTop:"1px solid var(--bdr)",marginTop:5,paddingTop:5}}>
+        {row(foreign?"Total ("+cur+")":"Total to pay now",pb.total,!foreign)}
+        {foreign&&<div style={{display:"flex",justifyContent:"space-between",fontSize:13,padding:"3px 0",fontWeight:800}}><span>You pay now (NGN)</span><span>{formatNgn(charge)}</span></div>}
+        {own&&<div style={{textAlign:"right",fontSize:11,color:"var(--sub)"}}>{own}</div>}
+      </div>
     </div>
-  );
+    <FxDisclosure pb={pb}/>
+  </>);
 }
 
 function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
   const[idx,setIdx]=useState(0);
   const[busy,setBusy]=useState(false);
   const[err,setErr]=useState("");
+  const cc=useCurrency();
   const[pb,setPb]=useState(null);   // exact amounts, calculated by the server
+  const wantDisplay=cc.enabled&&cc.effective!=="NGN"?cc.effective:null;
   useEffect(()=>{
     let off=false;
-    supabase.rpc("service_price_breakdown",{p_service:svc.id}).then(({data,error})=>{if(!off&&!error&&data&&data.total) setPb(data);});
+    supabase.rpc("service_price_breakdown",{p_service:svc.id,p_display:wantDisplay}).then(({data,error})=>{if(!off&&!error&&data&&data.total) setPb(data);});
     return()=>{off=true;};
-  },[svc.id]);
-  const total=pb?pb.total:svc.price, cur=pb?pb.currency:svc.currency;
+  },[svc.id,wantDisplay]);
+  // the business's own price/currency, and the naira the customer will actually pay
+  const total=pb?pb.total:svc.price, cur=pb?pb.currency:(svc.currency||"NGN");
+  const charge=pb&&pb.charge_ngn!=null?pb.charge_ngn:cc.chargeNgn(total,cur);
   const cat=CATS.find(x=>x.id===item.cat)||CAT_OTHER;
   const imgs=Array.isArray(svc.images)?svc.images.filter(u=>typeof u==="string"):[];
   const mapUrl=svc.location?"https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(svc.location+(item.city?", "+item.city:"")):null;
@@ -4104,6 +4172,9 @@ function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
       const msg=String((error&&error.message)||"");
       setErr(/no longer available/i.test(msg)?"Sorry, this option was just taken or hidden by the business."
         :/own listing/i.test(msg)?"You can't reserve your own listing."
+        :/temporarily unavailable|out of date/i.test(msg)?"The exchange rate is updating. Please try again in a few minutes."
+        :/not supported/i.test(msg)?"Prices in this currency are not available right now."
+        :/already in progress/i.test(msg)?"A payment for this reservation is already in progress."
         :"We couldn't reserve this online right now. You can still send the business a request.");
       return;
     }
@@ -4135,7 +4206,8 @@ function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
           </div>
         )}
         <div className="modal-title" style={{marginBottom:2}}>{svc.name}</div>
-        <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--g)",margin:"2px 0 8px"}}><Money ngn={total}/></div>
+        <div style={{fontFamily:"'Fraunces',serif",fontSize:22,fontWeight:900,color:"var(--g)",margin:"2px 0 8px"}}>{cur==="NGN"?<Money ngn={total}/>:fmtPrice(total,cur)}</div>
+        {cur!=="NGN"&&<div style={{fontSize:13,fontWeight:700,margin:"-4px 0 8px"}}>{charge!=null?<>You pay {formatNgn(charge)} <span style={{fontWeight:500,color:"var(--sub)"}}>(in naira, at today's rate)</span></>:<span style={{color:"var(--sub)",fontWeight:500}}>The naira price is updating — please try again shortly.</span>}</div>}
         {pb&&<PriceBreakdown pb={pb}/>}
         {svc.location&&(
           <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:13,color:"var(--txt)",marginBottom:10}}>
@@ -4147,11 +4219,11 @@ function ServiceSheet({svc,item,onClose,onAsk,onRequested}){
         <div style={{fontSize:11,color:"var(--sub)",lineHeight:1.6,background:"var(--sand)",borderRadius:10,padding:"9px 11px",marginBottom:12}}>
           🔒 Your payment is held safely by Xairod and only released to the business after you confirm the service is delivered.
         </div>
-        <CurrencyDisclosure ngn={total}/>
+        {charge!=null&&<CurrencyDisclosure ngn={charge}/>}
         {err&&<div role="alert" style={{fontSize:12,color:"#C0392B",background:"rgba(192,57,43,0.08)",borderRadius:10,padding:"9px 11px",marginBottom:10}}>{err}</div>}
-        <button type="button" onClick={reserve} disabled={busy}
+        <button type="button" onClick={reserve} disabled={busy||charge==null}
           style={{width:"100%",background:"var(--g)",color:"white",border:"none",borderRadius:12,padding:"14px",fontFamily:"'Outfit',sans-serif",fontSize:14,fontWeight:800,cursor:busy?"default":"pointer",marginBottom:8,opacity:busy?0.7:1}}>
-          {busy?"Reserving…":"Reserve & pay "+fmtPrice(total,cur)}
+          {busy?"Reserving…":charge==null?"Naira price updating…":"Reserve & pay "+formatNgn(charge)}
         </button>
         <button type="button" onClick={onAsk}
           style={{width:"100%",background:"var(--card)",color:"var(--g)",border:"1.5px solid var(--bdr)",borderRadius:12,padding:"11px",fontFamily:"'Outfit',sans-serif",fontSize:13,fontWeight:700,cursor:"pointer",marginBottom:6}}>
